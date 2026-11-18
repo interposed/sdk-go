@@ -37,6 +37,7 @@ import (
 
 	interpose "github.com/interposed/sdk-go"
 	"github.com/interposed/sdk-go/provider/mem0"
+	"github.com/interposed/sdk-go/provider/turbopuffer"
 	"github.com/interposed/sdk-go/vault"
 )
 
@@ -84,6 +85,8 @@ func runCmd(args []string) {
 	envKeys := fs.Bool("env-keys", false, "dev only: lease credentials from the environment instead of the vault")
 	interval := fs.Duration("interval", 10*time.Second, "poll interval")
 	mem0Ref := fs.String("mem0-ref", "mem0", "vault ref (or env var with --env-keys) the mem0 credential is stored under")
+	tpufRef := fs.String("turbopuffer-ref", "turbopuffer", "vault ref (or env var with --env-keys) the turbopuffer credential is stored under")
+	tpufRegion := fs.String("turbopuffer-region", "", "turbopuffer region (optional; adapter default if empty)")
 	_ = fs.Parse(args)
 
 	if *subject == "" || *keyFile == "" {
@@ -106,6 +109,19 @@ func runCmd(args []string) {
 			return nil, fmt.Errorf("mem0: no credential leased (seed it with `executor vault-put --ref %s`)", *mem0Ref)
 		}
 		return mem0.New(secret), nil
+	})
+	// The second adapter drops in as one more Register call: the loop above does
+	// not change. A snapshot-class provider (branch/restore) reverses through the
+	// exact same executor, registry and vault as the compensate-class one.
+	reg.Register("turbopuffer", *tpufRef, func(secret string) (interpose.MemoryProvider, error) {
+		if secret == "" {
+			return nil, fmt.Errorf("turbopuffer: no credential leased (seed it with `executor vault-put --ref %s`)", *tpufRef)
+		}
+		var opts []turbopuffer.Option
+		if *tpufRegion != "" {
+			opts = append(opts, turbopuffer.WithRegion(*tpufRegion))
+		}
+		return turbopuffer.New(secret, opts...), nil
 	})
 
 	c, err := interpose.New(*subject,
