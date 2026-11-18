@@ -138,27 +138,46 @@ func (p *Provider) Write(ctx context.Context, namespace string, recs []interpose
 }
 
 // Invert derives the inverse of a write: delete the ids it created. Encoded as
-// "delete:<id>,<id>" so Compensate can replay it from the recorded string alone.
+// "delete:<namespace>|<id>,<id>" so Compensate can replay it from the recorded
+// string alone AND bind it to the namespace it was taken in, so a rollback step
+// cannot retarget the deletes to a different namespace than the step declares.
 func (p *Provider) Invert(ctx context.Context, ref interpose.WriteRef) (string, error) {
 	if len(ref.IDs) == 0 {
 		return "", nil
 	}
-	return "delete:" + strings.Join(ref.IDs, ","), nil
+	return "delete:" + ref.Namespace + "|" + strings.Join(ref.IDs, ","), nil
 }
 
 // Compensate runs a recorded inverse at rollback time. It is idempotent: a
 // delete of an id Mem0 no longer has (404) is treated as already undone, so the
 // same inverse can be applied more than once without error.
-func (p *Provider) Compensate(ctx context.Context, inverse, idempotencyKey string) error {
-	ids, ok := strings.CutPrefix(inverse, "delete:")
-	if !ok || ids == "" {
+func (p *Provider) Compensate(ctx context.Context, namespace, inverse, idempotencyKey string) error {
+	rest, ok := strings.CutPrefix(inverse, "delete:")
+	if !ok {
 		return fmt.Errorf("mem0: unrecognized inverse %q", inverse)
 	}
-	for _, id := range strings.Split(ids, ",") {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
+	// Require the namespace-bound form "ns|ids" and refuse an inverse whose
+	// namespace is not the step's own, so the delete cannot be retargeted to a
+	// namespace other than the one the step declares.
+	ns, idList, bound := strings.Cut(rest, "|")
+	if !bound {
+		return fmt.Errorf("mem0: inverse %q is not namespace-bound", inverse)
+	}
+	if ns != namespace {
+		return fmt.Errorf("mem0: inverse namespace %q does not match step target %q", ns, namespace)
+	}
+	var ids []string
+	for _, id := range strings.Split(idList, ",") {
+		if t := strings.TrimSpace(id); t != "" {
+			ids = append(ids, t)
 		}
+	}
+	// A compensate step that would delete nothing is a step that did not undo
+	// its write: treat it as a failure, not a silent success.
+	if len(ids) == 0 {
+		return fmt.Errorf("mem0: inverse %q names no ids to delete", inverse)
+	}
+	for _, id := range ids {
 		if err := p.deleteMemory(ctx, id); err != nil {
 			return err
 		}

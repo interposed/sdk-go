@@ -94,7 +94,7 @@ func (s snapProvider) Branch(context.Context, string) (string, string, error) {
 	*s.calls = append(*s.calls, "branch")
 	return "cp-1", "dig-1", nil
 }
-func (s snapProvider) Restore(context.Context, string) (string, error) { return "dig-1", nil }
+func (s snapProvider) Restore(context.Context, string, string) (string, error) { return "dig-1", nil }
 
 // recordingRecorder captures the mutations handed to it.
 type recordingRecorder struct{ got []Mutation }

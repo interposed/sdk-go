@@ -27,12 +27,12 @@ func (p *rbProvider) Write(context.Context, string, []Record) (WriteRef, error) 
 func (p *rbProvider) Branch(context.Context, string) (string, string, error) {
 	return "cp", "dig", nil
 }
-func (p *rbProvider) Restore(_ context.Context, cp string) (string, error) {
+func (p *rbProvider) Restore(_ context.Context, _ns, cp string) (string, error) {
 	p.calls = append(p.calls, "restore:"+cp)
 	return p.restoreDigest, p.restoreErr
 }
 func (p *rbProvider) Invert(context.Context, WriteRef) (string, error) { return "inv", nil }
-func (p *rbProvider) Compensate(_ context.Context, inv, _ string) error {
+func (p *rbProvider) Compensate(_ context.Context, _ns, inv, _ string) error {
 	p.calls = append(p.calls, "compensate:"+inv)
 	return p.compErr
 }
@@ -70,5 +70,17 @@ func TestApplyStepsVerifiesRestoreAndHaltsOnFailure(t *testing.T) {
 	}, only(stuck))
 	if len(halt.Applied) != 1 || halt.Applied[0] != "n1" || len(halt.Failed) != 1 || halt.Failed[0].NodeID != "n2" {
 		t.Fatalf("stuck compensation: applied=%v failed=%v, want n1 applied and n2 failed", halt.Applied, halt.Failed)
+	}
+}
+
+// TestApplyStepsFailsClosedOnUnknownClass proves an unrecognized reversal class
+// halts the plan and is reported, rather than being silently skipped while the
+// session is reported reversed.
+func TestApplyStepsFailsClosedOnUnknownClass(t *testing.T) {
+	rep := applySteps(context.Background(),
+		[]PlanStep{{NodeID: "n1", Class: "teleport", Target: "x:ns"}},
+		only(&rbProvider{}))
+	if len(rep.Applied) != 0 || len(rep.Failed) != 1 || rep.Failed[0].NodeID != "n1" {
+		t.Fatalf("unknown class should fail closed, got %+v", rep)
 	}
 }

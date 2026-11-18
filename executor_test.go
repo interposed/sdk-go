@@ -215,7 +215,7 @@ func (s *snapFake) Write(context.Context, string, []Record) (WriteRef, error) {
 func (s *snapFake) Branch(_ context.Context, _ string) (string, string, error) {
 	return "cp-1", s.restoreDigest, nil
 }
-func (s *snapFake) Restore(_ context.Context, checkpoint string) (string, error) {
+func (s *snapFake) Restore(_ context.Context, _ns, checkpoint string) (string, error) {
 	s.restoredTo = checkpoint
 	return s.restoreDigest, nil
 }

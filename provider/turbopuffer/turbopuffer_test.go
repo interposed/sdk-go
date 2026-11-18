@@ -202,7 +202,7 @@ func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	}
 
 	// Restore and verify the digest matches the recorded pre-image.
-	got, err := p.Restore(ctx, checkpoint)
+	got, err := p.Restore(ctx, ns, checkpoint)
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -253,7 +253,7 @@ func TestBranchOfEmptyNamespaceRestoresToEmpty(t *testing.T) {
 
 	// Restore should return the namespace to empty and verify against the empty
 	// pre-image digest.
-	got, err := p.Restore(ctx, checkpoint)
+	got, err := p.Restore(ctx, ns, checkpoint)
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -291,7 +291,7 @@ func TestWithContentDigestOffSkipsVerification(t *testing.T) {
 	if _, err := p.Write(ctx, ns, []interpose.Record{rec("b", "two")}); err != nil {
 		t.Fatalf("mutate: %v", err)
 	}
-	got, err := p.Restore(ctx, checkpoint)
+	got, err := p.Restore(ctx, ns, checkpoint)
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -305,5 +305,15 @@ func TestWithContentDigestOffSkipsVerification(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].ID != "a" {
 		t.Fatalf("restore did not revert content: %v", rows)
+	}
+}
+
+// TestRestoreRejectsNamespaceMismatch proves a crafted checkpoint cannot steer a
+// restore onto a namespace other than the step's own target.
+func TestRestoreRejectsNamespaceMismatch(t *testing.T) {
+	p := New("testkey")
+	ck := encodeCheckpoint(ckpt{Live: "victim-namespace", Empty: true})
+	if _, err := p.Restore(context.Background(), "my-namespace", ck); err == nil {
+		t.Fatal("restore of a checkpoint whose namespace differs from the step target should be refused")
 	}
 }

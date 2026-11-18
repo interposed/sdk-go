@@ -7,7 +7,10 @@
 // It is the only party that holds provider credentials. The agent proves its
 // identity and asks; the daemon decides and records; this executor, which is not
 // the agent, carries out a reversal with a leased key. That split is the point:
-// agents stay isolated from keys.
+// agents stay isolated from keys. For that isolation to hold against a local
+// attacker, run this executor under its own OS user (or in a container): the
+// local vault's seal key is a file its owning user can read, so sharing a uid
+// with the agents would let them read it.
 //
 // Usage:
 //
@@ -152,8 +155,15 @@ func runCmd(args []string) {
 	}
 }
 
-// pass runs one poll-and-reverse cycle and logs each outcome.
+// pass runs one poll-and-reverse cycle and logs each outcome. A panic in a
+// provider call is contained here so one bad step cannot crash-loop the standing
+// executor with the request still queued.
 func pass(ctx context.Context, c *interpose.Client, reg *interpose.Registry, broker vault.Broker) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("pass: recovered from panic: %v", r)
+		}
+	}()
 	reports, err := c.RunPendingRollbacks(ctx, reg, broker)
 	if err != nil {
 		log.Printf("poll: %v", err)

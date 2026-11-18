@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -131,7 +132,7 @@ func (p *Provider) Read(ctx context.Context, namespace string, q interpose.Query
 	var out struct {
 		Rows []map[string]any `json:"rows"`
 	}
-	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+namespace+"/query", body, &out); err != nil {
+	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(namespace)+"/query", body, &out); err != nil {
 		if isNotFound(err) {
 			return nil, nil
 		}
@@ -174,7 +175,7 @@ func (p *Provider) Write(ctx context.Context, namespace string, recs []interpose
 		// Only a namespace with vector columns requires a distance metric.
 		body["distance_metric"] = "cosine_distance"
 	}
-	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+namespace, body, nil); err != nil {
+	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(namespace), body, nil); err != nil {
 		return interpose.WriteRef{}, err
 	}
 	return interpose.WriteRef{Namespace: namespace, IDs: ids}, nil
@@ -199,7 +200,7 @@ func (p *Provider) Branch(ctx context.Context, namespace string) (checkpoint, di
 	}
 	snap := namespace + "__snap__" + randID()
 	// A copy-on-write branch into a fresh (empty) namespace; constant time.
-	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+snap,
+	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(snap),
 		map[string]any{"branch_from_namespace": namespace}, nil); err != nil {
 		return "", "", err
 	}
@@ -212,16 +213,23 @@ func (p *Provider) Branch(ctx context.Context, namespace string) (checkpoint, di
 // reproduced the recorded pre-image. For an empty-pre-image checkpoint the undo
 // is just the delete. The delete tolerates an already-absent namespace, so a
 // restore may be retried.
-func (p *Provider) Restore(ctx context.Context, checkpoint string) (digest string, err error) {
+func (p *Provider) Restore(ctx context.Context, namespace, checkpoint string) (digest string, err error) {
 	ck, err := decodeCheckpoint(checkpoint)
 	if err != nil {
 		return "", err
+	}
+	// Scope the restore to the step's own namespace: refuse a checkpoint whose
+	// live namespace is anything other than the one the step declares, so a
+	// crafted checkpoint cannot steer the restore (a delete + re-branch) onto
+	// another namespace.
+	if ck.Live != namespace {
+		return "", fmt.Errorf("turbopuffer: checkpoint namespace %q does not match step target %q", ck.Live, namespace)
 	}
 	if err := p.deleteNamespace(ctx, ck.Live); err != nil {
 		return "", err
 	}
 	if !ck.Empty {
-		if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+ck.Live,
+		if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(ck.Live),
 			map[string]any{"branch_from_namespace": ck.Snap}, nil); err != nil {
 			return "", err
 		}
@@ -254,7 +262,7 @@ func (p *Provider) export(ctx context.Context, namespace string) ([]map[string]a
 		var out struct {
 			Rows []map[string]any `json:"rows"`
 		}
-		if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+namespace+"/query", body, &out); err != nil {
+		if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(namespace)+"/query", body, &out); err != nil {
 			if isNotFound(err) {
 				return all, nil
 			}
@@ -269,7 +277,7 @@ func (p *Provider) export(ctx context.Context, namespace string) ([]map[string]a
 }
 
 func (p *Provider) deleteNamespace(ctx context.Context, namespace string) error {
-	err := p.doJSON(ctx, http.MethodDelete, "/v2/namespaces/"+namespace, nil, nil)
+	err := p.doJSON(ctx, http.MethodDelete, "/v2/namespaces/"+url.PathEscape(namespace), nil, nil)
 	if err != nil && isNotFound(err) {
 		return nil // already gone: delete is idempotent
 	}

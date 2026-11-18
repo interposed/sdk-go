@@ -66,8 +66,8 @@ func TestMem0AdapterRoundTrip(t *testing.T) {
 
 	// Invert encodes the delete of exactly those ids.
 	inv, err := p.Invert(ctx, ref)
-	if err != nil || inv != "delete:m1,m2" {
-		t.Fatalf("invert = %q, %v; want delete:m1,m2", inv, err)
+	if err != nil || inv != "delete:alice|m1,m2" {
+		t.Fatalf("invert = %q, %v; want delete:alice|m1,m2", inv, err)
 	}
 
 	// Read maps search results to records.
@@ -80,7 +80,7 @@ func TestMem0AdapterRoundTrip(t *testing.T) {
 	}
 
 	// Compensate deletes the ids, and a 404 (already gone) is not an error.
-	if err := p.Compensate(ctx, "delete:m1,gone", "alice:req:compensate"); err != nil {
+	if err := p.Compensate(ctx, "alice", "delete:alice|m1,gone", "alice:req:compensate"); err != nil {
 		t.Fatalf("compensate must treat a missing id as already-undone: %v", err)
 	}
 	if len(deleted) != 1 || deleted[0] != "m1" {
@@ -89,5 +89,26 @@ func TestMem0AdapterRoundTrip(t *testing.T) {
 
 	if p.Class() != interpose.ClassCompensate {
 		t.Fatalf("class = %q, want compensate", p.Class())
+	}
+}
+
+// TestCompensateScopesToNamespace proves the inverse is bound to the step's
+// namespace: a mismatched namespace, an unbound (legacy) inverse, and an inverse
+// that names no ids are all refused, so a rollback step cannot be retargeted or
+// quietly no-op while counting as applied.
+func TestCompensateScopesToNamespace(t *testing.T) {
+	p := New("testkey")
+	ctx := context.Background()
+	if err := p.Compensate(ctx, "alice", "delete:bob|m1", "k"); err == nil {
+		t.Fatal("namespace mismatch should be refused")
+	}
+	if err := p.Compensate(ctx, "alice", "delete:m1", "k"); err == nil {
+		t.Fatal("an inverse with no namespace binding should be refused")
+	}
+	if err := p.Compensate(ctx, "alice", "delete:alice|", "k"); err == nil {
+		t.Fatal("an inverse naming no ids should be refused, not a silent no-op")
+	}
+	if err := p.Compensate(ctx, "alice", "delete:alice| , ", "k"); err == nil {
+		t.Fatal("an inverse of only blank ids should be refused")
 	}
 }

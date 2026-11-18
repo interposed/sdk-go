@@ -182,7 +182,7 @@ func (m *memFake) Invert(_ context.Context, ref WriteRef) (string, error) {
 	return ref.Namespace + "|" + strings.Join(ref.IDs, ","), nil
 }
 
-func (m *memFake) Compensate(_ context.Context, inverse, _ string) error {
+func (m *memFake) Compensate(_ context.Context, _ns, inverse, _ string) error {
 	ns, ids, ok := strings.Cut(inverse, "|")
 	if !ok {
 		return fmt.Errorf("memfake: bad inverse %q", inverse)

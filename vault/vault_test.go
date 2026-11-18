@@ -149,3 +149,47 @@ func contains(hay, needle []byte) bool {
 	}
 	return false
 }
+
+// TestLocalVaultRefusesLoosePermsKey proves a seal key that is group/world
+// readable is refused rather than used, so a planted or leaked key cannot seal
+// the store.
+func TestLocalVaultRefusesLoosePermsKey(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a seal key with loose permissions.
+	if err := os.WriteFile(filepath.Join(dir, sealKeyFile), make([]byte, 32), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenLocal(dir); err == nil {
+		t.Fatal("OpenLocal should refuse a group/world-accessible seal key")
+	}
+}
+
+// TestLocalVaultConcurrentFirstUseAgreeOnKey proves the exclusive-create seal
+// key is race-safe: two concurrent OpenLocal calls on a fresh dir end up with
+// the same key, so one cannot seal a store the other cannot open.
+func TestLocalVaultConcurrentFirstUseAgreeOnKey(t *testing.T) {
+	dir := t.TempDir()
+	type res struct {
+		v   *LocalVault
+		err error
+	}
+	ch := make(chan res, 2)
+	for i := 0; i < 2; i++ {
+		go func() { v, err := OpenLocal(dir); ch <- res{v, err} }()
+	}
+	a, b := <-ch, <-ch
+	if a.err != nil || b.err != nil {
+		t.Fatalf("concurrent OpenLocal errored: %v / %v", a.err, b.err)
+	}
+	// Seal with one, read with the other: must agree on the key.
+	if err := a.v.Put("ref", "val"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.v.Lease(context.Background(), "ref")
+	if err != nil || s.Value != "val" {
+		t.Fatalf("second instance could not read first's store: val=%q err=%v (keys disagree)", s.Value, err)
+	}
+}

@@ -78,10 +78,13 @@ type Snapshotter interface {
 	// checkpoint ref plus the content digest of the pre-write state. The digest
 	// is what a later restore is verified against.
 	Branch(ctx context.Context, namespace string) (checkpoint, digest string, err error)
-	// Restore reverts to a checkpoint and returns the content digest the state
-	// has afterward, so the caller can confirm the restore reproduced the
-	// recorded pre-image rather than trust the handle blindly.
-	Restore(ctx context.Context, checkpoint string) (digest string, err error)
+	// Restore reverts namespace to a checkpoint and returns the content digest
+	// the state has afterward, so the caller can confirm the restore reproduced
+	// the recorded pre-image rather than trust the handle blindly. namespace is
+	// the step's own target: an implementation MUST refuse a checkpoint that
+	// names a different namespace, so a rollback cannot be steered to touch a
+	// namespace other than the one the step declares.
+	Restore(ctx context.Context, namespace, checkpoint string) (digest string, err error)
 }
 
 // Compensator is the optional capability of a ClassCompensate provider: derive
@@ -89,9 +92,11 @@ type Snapshotter interface {
 type Compensator interface {
 	// Invert derives the inverse of a write, called at write time.
 	Invert(ctx context.Context, ref WriteRef) (inverse string, err error)
-	// Compensate runs a recorded inverse at rollback time. It must be
-	// idempotent: the same idempotencyKey may be applied more than once.
-	Compensate(ctx context.Context, inverse, idempotencyKey string) error
+	// Compensate runs a recorded inverse against namespace at rollback time. It
+	// must be idempotent (the same idempotencyKey may be applied more than once)
+	// and MUST refuse an inverse that targets a namespace other than the one
+	// passed, so the undo cannot be retargeted away from the step's declaration.
+	Compensate(ctx context.Context, namespace, inverse, idempotencyKey string) error
 }
 
 // Memory is a governed client for one memory provider. Every Read and Write is

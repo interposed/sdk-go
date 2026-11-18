@@ -153,6 +153,7 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 		}
 		snap, _ := p.(Snapshotter)
 		comp, _ := p.(Compensator)
+		ns := TargetNamespace(s.Target)
 
 		switch RollbackClass(s.Class) {
 		case ClassSnapshot:
@@ -160,7 +161,7 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 				rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "provider has no Snapshotter"})
 				return rep
 			}
-			got, err := snap.Restore(ctx, s.Checkpoint)
+			got, err := snap.Restore(ctx, ns, s.Checkpoint)
 			if err != nil {
 				rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "restore: " + err.Error()})
 				return rep
@@ -177,15 +178,19 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 				rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "provider has no Compensator"})
 				return rep
 			}
-			if err := comp.Compensate(ctx, s.Inverse, s.IdempotencyKey); err != nil {
+			if err := comp.Compensate(ctx, ns, s.Inverse, s.IdempotencyKey); err != nil {
 				rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "compensate: " + err.Error()})
 				return rep
 			}
 			rep.Applied = append(rep.Applied, s.NodeID)
 
 		default:
-			// A pivot never appears in a plan (the daemon excludes it); ignore
-			// anything unexpected rather than guess at how to undo it.
+			// Fail closed on an unrecognized reversal class rather than continue:
+			// the daemon excludes pivots from a plan, so an unknown class here is
+			// a malformed plan, and silently skipping it would report the session
+			// reversed when a step was not applied.
+			rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "unknown reversal class: " + s.Class})
+			return rep
 		}
 	}
 	return rep
@@ -269,9 +274,10 @@ func (c *Client) fetchPlan(ctx context.Context, session string) (planResponse, e
 
 func (c *Client) reportResult(ctx context.Context, rep RollbackReport) error {
 	body, err := json.Marshal(map[string]any{
-		"session": rep.Session,
-		"applied": rep.Applied,
-		"failed":  rep.Failed,
+		"session":    rep.Session,
+		"applied":    rep.Applied,
+		"failed":     rep.Failed,
+		"blocked_by": rep.BlockedBy,
 	})
 	if err != nil {
 		return err

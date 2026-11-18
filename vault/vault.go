@@ -11,7 +11,13 @@
 // implement Broker, never requirements.
 //
 // The invariant this seam exists to hold: agents are isolated from keys. Only a
-// trusted executor leases, and only for one apply.
+// trusted executor leases, and only for one apply. That isolation holds against
+// the daemon, the process table and logs unconditionally; against a local
+// attacker it holds only when the executor runs as a different OS user (or in a
+// container) than the agents, since LocalVault's seal key is a file the owning
+// user can read. OpenLocal enforces that the vault dir and seal key are
+// owner-only and owned by the current user, but it cannot stop that same user's
+// other processes. Run the executor under its own uid.
 package vault
 
 import (
@@ -27,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 )
 
 // ErrNotFound is returned by a Broker when no secret is stored for a ref.
@@ -82,25 +89,91 @@ func OpenLocal(dir string) (*LocalVault, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("vault: create dir: %w", err)
 	}
-	keyPath := filepath.Join(dir, sealKeyFile)
-	key, err := os.ReadFile(keyPath)
-	switch {
-	case err == nil:
-		if len(key) != 32 {
-			return nil, fmt.Errorf("vault: seal key %s is %d bytes, want 32", keyPath, len(key))
-		}
-	case os.IsNotExist(err):
-		key = make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(keyPath, key, 0o600); err != nil {
-			return nil, fmt.Errorf("vault: write seal key: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("vault: read seal key: %w", err)
+	// A pre-existing dir that is group/world writable, or owned by someone else,
+	// could let another user replace the seal key or plant a symlink: refuse it.
+	// A merely world-readable dir is fine - the key file itself is owner-only.
+	if fi, err := os.Stat(dir); err != nil {
+		return nil, err
+	} else if err := checkDirSafe(dir, fi); err != nil {
+		return nil, err
+	}
+	key, err := loadOrCreateSealKey(filepath.Join(dir, sealKeyFile))
+	if err != nil {
+		return nil, err
 	}
 	return &LocalVault{dir: dir, sealKey: key}, nil
+}
+
+// loadOrCreateSealKey returns the 32-byte seal key, creating it atomically on
+// first use. The exclusive create wins any race between a concurrent `run` and
+// `vault-put` (only one process generates the key; the other reads it), and
+// never overwrites an existing key. An existing key is accepted only if it is
+// owner-only and owned by the current user, so a key planted by another user
+// with loose permissions is refused rather than used to seal secrets.
+func loadOrCreateSealKey(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	switch {
+	case err == nil:
+		key := make([]byte, 32)
+		if _, kerr := rand.Read(key); kerr != nil {
+			f.Close()
+			return nil, kerr
+		}
+		if _, werr := f.Write(key); werr != nil {
+			f.Close()
+			return nil, werr
+		}
+		if cerr := f.Close(); cerr != nil {
+			return nil, cerr
+		}
+		return key, nil
+	case errors.Is(err, os.ErrExist):
+		// Already present (or we lost the create race): read and validate it.
+	default:
+		return nil, fmt.Errorf("vault: create seal key: %w", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkOwnerOnly(path, fi); err != nil {
+		return nil, err
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("vault: read seal key: %w", err)
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("vault: seal key %s is %d bytes, want 32", path, len(key))
+	}
+	return key, nil
+}
+
+// checkOwnerOnly refuses a file that is readable by group or other, or that is
+// not owned by the current user. It is the vault's trust-anchor check on the
+// seal key: it must be readable only by the executor's own user.
+func checkOwnerOnly(path string, fi os.FileInfo) error {
+	if fi.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("vault: %s is accessible to group/other (mode %#o); want owner-only", path, fi.Mode().Perm())
+	}
+	return checkOwnedByMe(path, fi)
+}
+
+// checkDirSafe refuses a vault directory that is group/other writable or owned
+// by another user: either would let someone else replace the key or plant a
+// symlink. A world-readable dir is allowed because the key file is owner-only.
+func checkDirSafe(path string, fi os.FileInfo) error {
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("vault: dir %s is group/other writable (mode %#o)", path, fi.Mode().Perm())
+	}
+	return checkOwnedByMe(path, fi)
+}
+
+func checkOwnedByMe(path string, fi os.FileInfo) error {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("vault: %s is not owned by the current user", path)
+	}
+	return nil
 }
 
 // Put stores value under ref, sealing the updated store. It is the write path
@@ -214,9 +287,25 @@ func (v *LocalVault) store(m map[string]string) error {
 	}
 	sealed := gcm.Seal(nonce, nonce, plain, nil)
 	enc := base64.StdEncoding.EncodeToString(sealed)
-	tmp := filepath.Join(v.dir, storeFile+".tmp")
-	if err := os.WriteFile(tmp, []byte(enc), 0o600); err != nil {
+	// A fresh uniquely-named temp file (not a fixed name) avoids following a
+	// symlink planted at a predictable path; fsync before the atomic rename so a
+	// crash cannot leave a truncated store with the old one already gone.
+	f, err := os.CreateTemp(v.dir, "store-*.tmp")
+	if err != nil {
 		return fmt.Errorf("vault: write store: %w", err)
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // no-op after a successful rename
+	if _, err := f.Write([]byte(enc)); err != nil {
+		f.Close()
+		return fmt.Errorf("vault: write store: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("vault: sync store: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return err
 	}
 	return os.Rename(tmp, filepath.Join(v.dir, storeFile))
 }

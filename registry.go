@@ -81,6 +81,18 @@ func ProviderName(target string) string {
 	return target
 }
 
+// TargetNamespace extracts the namespace from a rollback Target
+// ("<provider>:<namespace>") - everything after the first colon. A target with
+// no colon has an empty namespace. The executor passes this to an adapter's
+// undo call so the adapter can refuse a checkpoint or inverse that names a
+// different namespace.
+func TargetNamespace(target string) string {
+	if i := strings.IndexByte(target, ':'); i >= 0 {
+		return target[i+1:]
+	}
+	return ""
+}
+
 // errNoProvider reports a target whose provider id is not registered.
 func errNoProvider(target string) error {
 	return fmt.Errorf("no provider registered for %q (target %q)", ProviderName(target), target)
