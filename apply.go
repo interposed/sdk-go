@@ -191,6 +191,34 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 	return rep
 }
 
+// RunPendingRollbacks executes one pass of the standing executor: it asks the
+// daemon which sessions an operator has requested a rollback for, and reverses
+// each one through the registry + vault. It is the loop the executor binary runs
+// on a ticker, factored out so one pass is testable against a mock daemon.
+//
+// A failure to list the pending sessions halts the pass (nothing to do safely).
+// A failure on one session is captured in that session's report and never stops
+// the others: one unreachable provider must not block every other rollback.
+func (c *Client) RunPendingRollbacks(ctx context.Context, reg *Registry, br vault.Broker) ([]RollbackReport, error) {
+	sessions, err := c.PendingRollbacks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]RollbackReport, 0, len(sessions))
+	for _, s := range sessions {
+		rep, err := c.RollbackWith(ctx, s, reg, br)
+		if err != nil {
+			reports = append(reports, RollbackReport{
+				Session: s,
+				Failed:  []FailedStep{{NodeID: s, Reason: err.Error()}},
+			})
+			continue
+		}
+		reports = append(reports, rep)
+	}
+	return reports, nil
+}
+
 // PendingRollbacks returns the sessions an operator has asked to be rolled back.
 // An executor polls this and calls Rollback for each session whose provider it
 // holds. The operator triggers; the executor, which has the provider
