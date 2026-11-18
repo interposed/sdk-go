@@ -15,40 +15,91 @@ package interpose
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
-	"github.com/interposed/interpose/pkg/aauth"
+	aauth "github.com/aauth-dev/aauth-go"
 	aauthclient "github.com/interposed/interpose/pkg/aauth/client"
 )
 
 // DefaultAddr is the address the SDK connects to when neither WithAddr
-// nor the INTERPOSE_ADDR env var supply one.
-const DefaultAddr = "127.0.0.1:7421"
+// nor the INTERPOSE_ADDR env var supply one. It matches the interposed
+// daemon's default listen address (`interposed up --listen`).
+const DefaultAddr = "127.0.0.1:7425"
 
 // Client connects to a local interpose daemon and requests permission
 // for agent actions. One Client per agent process; safe for concurrent
 // use across goroutines.
 //
 // Under the hood, Client delegates to interpose's pkg/aauth/client which
-// implements the full AAuth wire protocol: ed25519 agent token minting,
-// Signature-Key header, RFC 9421 HTTP Message Signatures, Content-Digest.
-// The SDK exposes a small, opinionated API on top of that ceremony so
-// agent code never has to think about JWTs or signatures.
+// implements the full AAuth wire protocol: Signature-Key header, RFC 9421
+// HTTP Message Signatures, Content-Digest. The one thing the SDK overrides is
+// the token: instead of a bare aauth agent token (typ aa-agent+jwt, which the
+// daemon rejects), it self-mints the auth token the interposed daemon expects
+// (typ aa-auth+jwt) via WithTokenSource - see mintInterposedAuthToken. The SDK
+// exposes a small, opinionated API on top of that ceremony so agent code never
+// has to think about JWTs or signatures.
 type Client struct {
-	aac *aauthclient.Client
-	pid int
+	aac      *aauthclient.Client
+	pid      int
+	recorder MutationRecorder
+	session  string // threads governed calls + rollback nodes to one session
+
+	// identity + connection config, resolved in New after options are applied.
+	addr       string
+	httpClient *http.Client
+	timeout    time.Duration
+	keyFile    string
+	issuer     string
+	resource   string
+	subject    string
+	key        ed25519.PrivateKey
 }
 
-// Option configures a Client. See WithAddr, WithHTTPClient, WithTimeout.
+// Option configures a Client. See WithAddr, WithKeyFile, WithSubject,
+// WithSession, WithHTTPClient, WithTimeout.
 type Option func(*Client)
 
 // WithAddr overrides the daemon address (host:port form). Precedence:
 // explicit WithAddr > INTERPOSE_ADDR env var > DefaultAddr.
 func WithAddr(addr string) Option {
-	return func(c *Client) { c.aac.PSBase = "http://" + addr }
+	return func(c *Client) { c.addr = addr }
+}
+
+// WithKeyFile persists the agent's signing key at path (PKCS#8 PEM, created on
+// first use, 0600) and reuses it on later runs, so the identity is stable and
+// can be enrolled once. Without it, each process gets a fresh in-memory key -
+// fine for a throwaway, but an enrolled identity would go stale next run.
+func WithKeyFile(path string) Option {
+	return func(c *Client) { c.keyFile = path }
+}
+
+// WithSubject overrides the token subject (the principal the daemon records).
+// Defaults to the agent name. Enroll the same subject you run with.
+func WithSubject(sub string) Option {
+	return func(c *Client) { c.subject = sub }
+}
+
+// WithIssuer overrides the token issuer id (default InternalIssuer). The enrolled
+// agent key is registered under this issuer.
+func WithIssuer(iss string) Option {
+	return func(c *Client) { c.issuer = iss }
+}
+
+// WithResource overrides the daemon audience the token is minted for (default
+// DefaultResource). Must match the daemon's configured resource.
+func WithResource(resource string) Option {
+	return func(c *Client) { c.resource = resource }
+}
+
+// WithSession sets the session id that threads this client's governed calls and
+// rollback nodes together, so a reversal plan can be scoped to one session.
+func WithSession(id string) Option {
+	return func(c *Client) { c.session = id }
 }
 
 // WithHTTPClient injects a custom http.Client. Useful for tests, custom
@@ -56,28 +107,30 @@ func WithAddr(addr string) Option {
 // minute timeout — long enough to wait for a hardware-authenticator
 // touch but short enough to detect a dead broker.
 func WithHTTPClient(h *http.Client) Option {
-	return func(c *Client) { c.aac.HTTPClient = h }
+	return func(c *Client) { c.httpClient = h }
 }
 
 // WithTimeout sets the HTTP client timeout. Overrides the default 5 min.
 // Use a context with a deadline for finer per-call control.
 func WithTimeout(d time.Duration) Option {
-	return func(c *Client) {
-		if c.aac.HTTPClient == nil {
-			c.aac.HTTPClient = &http.Client{}
-		}
-		c.aac.HTTPClient.Timeout = d
-	}
+	return func(c *Client) { c.timeout = d }
 }
 
 // New creates a Client for an agent with the given name. agentName is a
 // human-readable label that appears in the audit log (e.g. "claude-code",
-// "research-bot-v2"). A fresh Ed25519 keypair is generated per-process —
-// agent identities are instance-scoped per the AAuth spec; the SDK does
-// not persist agent keys.
+// "research-bot-v2").
 //
-// Returns an error if agentName is empty or key generation fails. Does
-// NOT contact the daemon — connection happens lazily on the first
+// Identity: pass WithKeyFile to persist the agent's signing key, so the same
+// identity can be enrolled once and reused across runs. Without it, a fresh
+// Ed25519 key is generated per-process - fine for a throwaway, but an enrolled
+// identity would go stale next run. Either way the client signs its calls with
+// that key and self-mints the auth token the interposed daemon expects (not a
+// bare aauth agent token); the subject, issuer and resource come from
+// WithSubject / WithIssuer / WithResource (defaults: agentName, InternalIssuer,
+// DefaultResource). Register the identity once with EnrollSelf (or cmd/enroll).
+//
+// Returns an error if agentName is empty or key loading/generation fails. Does
+// NOT contact the daemon - connection happens lazily on the first
 // RequestPermission call.
 func New(agentName string, opts ...Option) (*Client, error) {
 	if agentName == "" {
@@ -87,17 +140,52 @@ func New(agentName string, opts ...Option) (*Client, error) {
 	if addr == "" {
 		addr = DefaultAddr
 	}
-	hostname, _ := os.Hostname()
-	agent, err := aauth.NewLocalAgent(agentName, hostname, "http://"+addr)
-	if err != nil {
-		return nil, fmt.Errorf("create agent identity: %w", err)
-	}
 	c := &Client{
-		aac: aauthclient.New("http://"+addr, agent),
-		pid: os.Getpid(),
+		pid:      os.Getpid(),
+		recorder: noopRecorder{},
+		addr:     addr,
+		issuer:   InternalIssuer,
+		resource: DefaultResource,
+		subject:  agentName,
 	}
 	for _, opt := range opts {
 		opt(c)
+	}
+
+	// Resolve the signing key: persisted (stable, enrollable) when WithKeyFile is
+	// set, else a fresh per-process key.
+	key, err := LoadOrCreateKey(c.keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("agent key: %w", err)
+	}
+	c.key = key
+
+	// The agent signs requests with this key and mints the auth token the
+	// interposed daemon expects (not a bare aauth agent token): issuer, resource
+	// and subject are captured from the resolved config.
+	hostname, _ := os.Hostname()
+	sub, iss, resource := c.subject, c.issuer, c.resource
+	agent, err := aauth.NewAgent(
+		aauth.AgentIdentifier{Name: aauthSafeName(agentName), Domain: aauthSafeDomain(hostname)},
+		aauth.WithKey(key),
+		aauth.WithPersonServer("http://"+c.addr),
+		aauth.WithTokenSource(func() (string, error) {
+			return mintInterposedAuthToken(key, sub, iss, resource)
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create agent identity: %w", err)
+	}
+
+	c.aac = aauthclient.New("http://"+c.addr, agent)
+	if c.httpClient != nil {
+		c.aac.HTTPClient = c.httpClient
+	}
+	if c.timeout > 0 {
+		if c.aac.HTTPClient == nil {
+			c.aac.HTTPClient = &http.Client{}
+		}
+		c.aac.HTTPClient.Timeout = c.timeout
 	}
 	return c, nil
 }
@@ -105,7 +193,23 @@ func New(agentName string, opts ...Option) (*Client, error) {
 // AgentID returns the AAuth-scheme agent identifier this client uses.
 // Format: "aauth:<name>@<hostname>". Useful for log lines and for
 // matching audit log entries on the broker side.
-func (c *Client) AgentID() string { return c.aac.Agent.ID }
+func (c *Client) AgentID() string { return c.aac.Agent.ID.String() }
+
+// aauthSafeDomain lowercases and trims a hostname for use as an aauth
+// identifier domain (the verifier rejects a mixed-case domain).
+func aauthSafeDomain(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		host = "localhost"
+	}
+	return host
+}
+
+// aauthSafeName strips the aauth identifier separators ('+' and '@', plus
+// spaces) so an arbitrary agent name is safe to embed in an AgentIdentifier.
+func aauthSafeName(s string) string {
+	return strings.NewReplacer("+", "-", "@", "-", " ", "-").Replace(s)
+}
 
 // RequestPermission is the underlying primitive: synchronously asks the
 // daemon to gate an action. Blocks until the user approves, denies, or
