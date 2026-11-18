@@ -1,6 +1,6 @@
-# interpose-sdk-go
+# sdk-go
 
-[![govulncheck](https://github.com/interposed/interpose-sdk-go/actions/workflows/govulncheck.yml/badge.svg)](https://github.com/interposed/interpose-sdk-go/actions/workflows/govulncheck.yml)
+[![govulncheck](https://github.com/interposed/sdk-go/actions/workflows/govulncheck.yml/badge.svg)](https://github.com/interposed/sdk-go/actions/workflows/govulncheck.yml)
 
 Cooperative-agent client for the [interpose](https://github.com/interposed/interpose) daemon. Agents call `RequestPermission` (or one of the typed helpers) before performing a gated action; the daemon either auto-allows under policy, prompts the user for hardware-backed approval (passkey / YubiKey), or denies.
 
@@ -13,7 +13,7 @@ This is the SDK an AI agent (or any process acting on behalf of a user) imports 
 Go 1.25 or later.
 
 ```bash
-go get github.com/interposed/interpose-sdk-go
+go get github.com/interposed/sdk-go
 ```
 
 > **Note:** The SDK currently imports AAuth primitives from `interposed/interpose`, which is still a private repo. External users will not be able to `go build` until those primitives are relocated into this SDK (planned). For local development against both repos, clone them as siblings - the SDK's `go.mod` has a `replace` directive (`github.com/interposed/interpose => ../interpose`) that picks up your local checkout automatically.
@@ -29,7 +29,7 @@ import (
     "context"
     "log"
 
-    interpose "github.com/interposed/interpose-sdk-go"
+    interpose "github.com/interposed/sdk-go"
 )
 
 func main() {
@@ -95,7 +95,7 @@ interpose.New("my-agent",
 
 ## pkg/license
 
-`github.com/interposed/interpose-sdk-go/pkg/license` holds the signed-licence types shared with the interpose licensing backend and CLI: `License`, `Signed`, `Sign`, `Verify`, `Canonical`, `IsExpired`, `IsForever`. Tiers are `TierFree`, `TierTrial`, `TierAcademic`, `TierYearly` and `TierForever`. This is separate from the cooperative-agent client above.
+`github.com/interposed/sdk-go/pkg/license` holds the signed-licence types shared with the interpose licensing backend and CLI: `License`, `Signed`, `Sign`, `Verify`, `Canonical`, `IsExpired`, `IsForever`. Tiers are `TierFree`, `TierTrial`, `TierAcademic`, `TierYearly` and `TierForever`. This is separate from the cooperative-agent client above.
 
 ---
 
