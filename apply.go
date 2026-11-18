@@ -9,6 +9,7 @@ import (
 	"net/url"
 
 	aauth "github.com/aauth-dev/aauth-go"
+	"github.com/interposed/sdk-go/vault"
 )
 
 // PlanStep is one reversal step as the daemon hands it to the executor: the
@@ -39,18 +40,93 @@ type RollbackReport struct {
 	BlockedBy string       // the pivot id the plan stopped at, if any
 }
 
-// Rollback reverses a session: it fetches the reviewed plan from the daemon,
-// applies each step against the provider (the only party that holds the memory
-// backend), and reports the outcome back for the daemon to record. The provider
-// must implement Snapshotter and/or Compensator for the classes its plan
-// contains. Execution lives here, not in the daemon, because this is where the
-// provider credentials are.
+// providerResolver maps a step's Target to the provider that can undo it. The
+// executor uses one resolver for the whole plan so a single-provider rollback
+// and a registry-dispatched, multi-provider rollback share the same apply loop.
+type providerResolver func(ctx context.Context, target string) (MemoryProvider, error)
+
+// Rollback reverses a session against a single known provider: it fetches the
+// reviewed plan from the daemon, applies each step against the provider (the
+// only party that holds the memory backend), and reports the outcome back for
+// the daemon to record. The provider must implement Snapshotter and/or
+// Compensator for the classes its plan contains. Execution lives here, not in
+// the daemon, because this is where the provider credentials are.
+//
+// Use RollbackWith when a plan can span several providers, or when the
+// credential should be leased from a vault rather than baked into p.
 func (c *Client) Rollback(ctx context.Context, session string, p MemoryProvider) (RollbackReport, error) {
+	return c.rollback(ctx, session, func(context.Context, string) (MemoryProvider, error) {
+		return p, nil
+	})
+}
+
+// RollbackWith reverses a session by dispatching each step to the provider named
+// in its Target, built from the registry with its credential leased from the
+// vault for the length of the apply and returned afterward. This is the seam the
+// standing executor runs on: providers are pluggable (the registry) and agents
+// are isolated from keys (the vault leases to the executor, never to the agent).
+//
+// Leases are acquired lazily, once per provider id in the plan, and all returned
+// when the rollback finishes, whatever its outcome.
+func (c *Client) RollbackWith(ctx context.Context, session string, reg *Registry, br vault.Broker) (RollbackReport, error) {
+	if reg == nil || br == nil {
+		return RollbackReport{}, fmt.Errorf("%w: RollbackWith needs a registry and a vault broker", ErrInvalidRequest)
+	}
+	resolve, done := newRegistryResolver(reg, br)
+	defer done(ctx)
+	return c.rollback(ctx, session, resolve)
+}
+
+// newRegistryResolver builds the resolver the registry-dispatched executor runs
+// on, plus a done func that returns every lease it took. A provider is built
+// once per id (cached), its credential leased from the vault the first time it
+// is needed and returned when done is called. Extracted so the exact dispatch
+// and lease lifecycle can be tested without a daemon.
+func newRegistryResolver(reg *Registry, br vault.Broker) (resolve providerResolver, done func(ctx context.Context)) {
+	built := map[string]MemoryProvider{}
+	var leases []vault.Secret
+
+	resolve = func(ctx context.Context, target string) (MemoryProvider, error) {
+		id := ProviderName(target)
+		if p, ok := built[id]; ok {
+			return p, nil
+		}
+		entry, ok := reg.lookup(id)
+		if !ok {
+			return nil, errNoProvider(target)
+		}
+		var secret string
+		if entry.secretRef != "" {
+			s, err := br.Lease(ctx, entry.secretRef)
+			if err != nil {
+				return nil, fmt.Errorf("lease credential for %q: %w", id, err)
+			}
+			leases = append(leases, s)
+			secret = s.Value
+		}
+		p, err := entry.factory(secret)
+		if err != nil {
+			return nil, fmt.Errorf("build provider %q: %w", id, err)
+		}
+		built[id] = p
+		return p, nil
+	}
+	done = func(ctx context.Context) {
+		for _, s := range leases {
+			_ = br.Return(ctx, s)
+		}
+	}
+	return resolve, done
+}
+
+// rollback is the shared body: fetch the plan, apply it through the resolver,
+// and report the outcome back for the daemon to record.
+func (c *Client) rollback(ctx context.Context, session string, resolve providerResolver) (RollbackReport, error) {
 	plan, err := c.fetchPlan(ctx, session)
 	if err != nil {
 		return RollbackReport{}, err
 	}
-	rep := applySteps(ctx, plan.Steps, p)
+	rep := applySteps(ctx, plan.Steps, resolve)
 	rep.Session = session
 	if plan.BlockedBy != nil {
 		rep.BlockedBy = plan.BlockedBy.ID
@@ -61,16 +137,23 @@ func (c *Client) Rollback(ctx context.Context, session string, p MemoryProvider)
 	return rep, nil
 }
 
-// applySteps runs a plan against the provider, stopping at the first step it
-// cannot complete (the saga halt: a stuck compensation or an unverified restore
-// is surfaced, not skipped). It is pure over the provider, so the ordering and
-// the stop-on-failure behavior can be tested without a daemon.
-func applySteps(ctx context.Context, steps []PlanStep, p MemoryProvider) RollbackReport {
+// applySteps runs a plan, resolving each step to its provider and stopping at
+// the first step it cannot complete (the saga halt: a stuck compensation, an
+// unverified restore, or an unresolvable provider is surfaced, not skipped). It
+// is pure over the resolver, so ordering and stop-on-failure behavior can be
+// tested without a daemon or a vault.
+func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver) RollbackReport {
 	var rep RollbackReport
-	snap, _ := p.(Snapshotter)
-	comp, _ := p.(Compensator)
 
 	for _, s := range steps {
+		p, err := resolve(ctx, s.Target)
+		if err != nil {
+			rep.Failed = append(rep.Failed, FailedStep{s.NodeID, "resolve provider: " + err.Error()})
+			return rep
+		}
+		snap, _ := p.(Snapshotter)
+		comp, _ := p.(Compensator)
+
 		switch RollbackClass(s.Class) {
 		case ClassSnapshot:
 			if snap == nil {

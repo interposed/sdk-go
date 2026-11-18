@@ -50,14 +50,14 @@ func TestApplyStepsVerifiesRestoreAndHaltsOnFailure(t *testing.T) {
 		{NodeID: "n2", Class: "compensate", Inverse: "undo:9", IdempotencyKey: "n2:compensate"},
 		{NodeID: "n1", Class: "snapshot", Checkpoint: "cp-1", CheckpointDigest: "D"},
 	}
-	rep := applySteps(ctx, steps, clean)
+	rep := applySteps(ctx, steps, only(clean))
 	if len(rep.Applied) != 2 || len(rep.Failed) != 0 {
 		t.Fatalf("clean plan: applied=%v failed=%v, want both applied", rep.Applied, rep.Failed)
 	}
 
 	// Restore digest mismatch: the step that cannot be verified halts the plan.
 	bad := &rbProvider{restoreDigest: "WRONG"}
-	mism := applySteps(ctx, []PlanStep{{NodeID: "n1", Class: "snapshot", Checkpoint: "cp-1", CheckpointDigest: "D"}}, bad)
+	mism := applySteps(ctx, []PlanStep{{NodeID: "n1", Class: "snapshot", Checkpoint: "cp-1", CheckpointDigest: "D"}}, only(bad))
 	if len(mism.Applied) != 0 || len(mism.Failed) != 1 || mism.Failed[0].NodeID != "n1" {
 		t.Fatalf("digest mismatch: applied=%v failed=%v, want one failure on n1", mism.Applied, mism.Failed)
 	}
@@ -67,7 +67,7 @@ func TestApplyStepsVerifiesRestoreAndHaltsOnFailure(t *testing.T) {
 	halt := applySteps(ctx, []PlanStep{
 		{NodeID: "n1", Class: "snapshot", Checkpoint: "cp-1", CheckpointDigest: "D"},
 		{NodeID: "n2", Class: "compensate", Inverse: "undo:9", IdempotencyKey: "n2:compensate"},
-	}, stuck)
+	}, only(stuck))
 	if len(halt.Applied) != 1 || halt.Applied[0] != "n1" || len(halt.Failed) != 1 || halt.Failed[0].NodeID != "n2" {
 		t.Fatalf("stuck compensation: applied=%v failed=%v, want n1 applied and n2 failed", halt.Applied, halt.Failed)
 	}
