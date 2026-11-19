@@ -277,6 +277,113 @@ func TestE2E_LaunchedSessionMemoryRecorded(t *testing.T) {
 	t.Logf("launcher e2e ok: %d bare `memory save` calls recorded under %q, listed reversible by the operator", saves, subject)
 }
 
+// TestE2E_FileWriteRollback proves a file/code change is rollbackable through the
+// same graph/plan/executor the memory path uses: a governed `files write`
+// checkpoints the pre-image and records a filesystem.write Snapshot node; the
+// operator lists it reversible; the executor restores the pre-image. Overwrite
+// here (a new file would be deleted on restore, covered by the fs provider unit
+// tests). Uses the real `files` and `executor` binaries, so no import cycle.
+//
+// Skipped unless INTERPOSED_BIN is set (see TestE2E_StandingExecutorLoop).
+func TestE2E_FileWriteRollback(t *testing.T) {
+	bin := os.Getenv("INTERPOSED_BIN")
+	if bin == "" {
+		t.Skip("set INTERPOSED_BIN to an interposed binary to run the file-rollback e2e")
+	}
+	dir := t.TempDir()
+	const addr = "127.0.0.1:7440"
+	const session = "file-session"
+	const subject = "file-bot"
+
+	cmd := exec.Command(bin, "up", "--listen", addr, "--posture", "observe", "--state", dir)
+	cmd.Env = append(os.Environ(), "HOME="+dir)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+
+	token := readToken(t, stderr)
+	waitReady(t, addr, token)
+
+	keyPath := filepath.Join(dir, "file-bot.key")
+	c, err := New(subject, WithAddr(addr), WithSubject(subject), WithKeyFile(keyPath))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if err := c.EnrollSelf(context.Background(), token); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if code := opPost(t, addr, token, "/api/rollbacks", `{"enabled":true}`); code != http.StatusOK {
+		t.Fatalf("enable rollbacks: status %d", code)
+	}
+
+	// Build the real binaries.
+	filesBin := filepath.Join(dir, "files")
+	execBin := filepath.Join(dir, "executor")
+	for _, b := range []struct{ out, pkg string }{{filesBin, "./cmd/files"}, {execBin, "./cmd/executor"}} {
+		build := exec.Command("go", "build", "-o", b.out, b.pkg)
+		build.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", b.pkg, err, out)
+		}
+	}
+
+	// A file with original contents, then a governed overwrite through the floor.
+	target := filepath.Join(dir, "code.txt")
+	if err := os.WriteFile(target, []byte("original\n"), 0o644); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+	ckptDir := filepath.Join(dir, "ckpt")
+	env := append(os.Environ(),
+		"INTERPOSE_ADDR="+addr,
+		"INTERPOSE_AGENT="+subject,
+		"INTERPOSE_AGENT_KEY="+keyPath,
+		"INTERPOSE_SESSION="+session,
+		"INTERPOSE_FS_CHECKPOINTS="+ckptDir,
+	)
+	w := exec.Command(filesBin, "write", target, "--data", "MODIFIED\n")
+	w.Env = env
+	if out, err := w.CombinedOutput(); err != nil {
+		t.Fatalf("files write failed: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "MODIFIED\n" {
+		t.Fatalf("file not written: %q", b)
+	}
+
+	// The operator lists the file change as reversible.
+	row, ok := operatorSessions(t, addr, token)[session]
+	if !ok {
+		t.Fatalf("file session not listed reversible: %v", operatorSessions(t, addr, token))
+	}
+	caps, _ := row["capabilities"].([]any)
+	if len(caps) != 1 || caps[0] != "filesystem.write" {
+		t.Fatalf("capabilities = %v, want [filesystem.write]", row["capabilities"])
+	}
+	if int(row["reversible_steps"].(float64)) != 1 {
+		t.Fatalf("reversible steps = %v, want 1", row["reversible_steps"])
+	}
+
+	// Request + reverse: the executor restores the pre-image.
+	if code := opPost(t, addr, token, "/api/rollback/request", `{"session":"`+session+`"}`); code != http.StatusOK {
+		t.Fatalf("request rollback: status %d", code)
+	}
+	ex := exec.Command(execBin, "run", "--once",
+		"--subject", subject, "--key", keyPath, "--addr", addr,
+		"--vault", filepath.Join(dir, "vault"), "--fs-checkpoints", ckptDir)
+	if out, err := ex.CombinedOutput(); err != nil {
+		t.Fatalf("executor run: %v\n%s", err, out)
+	}
+
+	if b, _ := os.ReadFile(target); string(b) != "original\n" {
+		t.Fatalf("rollback did not restore the file: got %q", b)
+	}
+	t.Logf("file-rollback e2e ok: governed overwrite recorded, operator listed it, executor restored the pre-image")
+}
+
 // operatorSessions fetches the operator reversible-sessions list (piece 1) and
 // indexes it by session id.
 func operatorSessions(t *testing.T, addr, token string) map[string]map[string]any {

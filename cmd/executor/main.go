@@ -39,6 +39,7 @@ import (
 	"time"
 
 	interpose "github.com/interposed/sdk-go"
+	fsprov "github.com/interposed/sdk-go/provider/fs"
 	"github.com/interposed/sdk-go/provider/local"
 	"github.com/interposed/sdk-go/provider/mem0"
 	"github.com/interposed/sdk-go/provider/turbopuffer"
@@ -87,6 +88,13 @@ func defaultLocalStore() string {
 	return filepath.Join(home, ".interposed", "memory")
 }
 
+// defaultFsCheckpoints is where the fs provider keeps file pre-images, matching
+// the file recorder's default.
+func defaultFsCheckpoints() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".interposed", "fs-checkpoints")
+}
+
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	addr := fs.String("addr", interpose.DefaultAddr, "daemon address host:port")
@@ -100,6 +108,7 @@ func runCmd(args []string) {
 	tpufRef := fs.String("turbopuffer-ref", "turbopuffer", "vault ref (or env var with --env-keys) the turbopuffer credential is stored under")
 	tpufRegion := fs.String("turbopuffer-region", "", "turbopuffer region (optional; adapter default if empty)")
 	localStore := fs.String("local-store", defaultLocalStore(), "store dir for the keyless local provider (must match the memory floor's store)")
+	fsCheckpoints := fs.String("fs-checkpoints", defaultFsCheckpoints(), "checkpoint dir for the fs provider (must match the file recorder's)")
 	_ = fs.Parse(args)
 
 	if *subject == "" || *keyFile == "" {
@@ -141,6 +150,12 @@ func runCmd(args []string) {
 	// a vault entry. Its store dir must match the floor's (--local-store).
 	reg.Register("local", "", func(string) (interpose.MemoryProvider, error) {
 		return local.New(*localStore)
+	})
+	// The filesystem snapshot provider: reverses a `fs:<path>` snapshot node by
+	// restoring the checkpointed pre-image. Keyless; its checkpoint dir must match
+	// the file recorder's.
+	reg.Register("fs", "", func(string) (interpose.MemoryProvider, error) {
+		return fsprov.New(*fsCheckpoints)
 	})
 
 	c, err := interpose.New(*subject,
