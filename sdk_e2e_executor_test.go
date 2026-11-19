@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/interposed/sdk-go/vault"
@@ -382,6 +383,146 @@ func TestE2E_FileWriteRollback(t *testing.T) {
 		t.Fatalf("rollback did not restore the file: got %q", b)
 	}
 	t.Logf("file-rollback e2e ok: governed overwrite recorded, operator listed it, executor restored the pre-image")
+}
+
+// TestE2E_GitCommitRollback proves the version-control snapshot adapter end to
+// end against a real daemon: a governed `vcs commit` checkpoints the pre-commit
+// HEAD and records a filesystem.write snapshot node, the operator lists it
+// reversible, and the executor resets the branch (and working tree) back to the
+// pre-commit HEAD. Local only.
+//
+// Skipped unless INTERPOSED_BIN is set (see TestE2E_StandingExecutorLoop).
+func TestE2E_GitCommitRollback(t *testing.T) {
+	bin := os.Getenv("INTERPOSED_BIN")
+	if bin == "" {
+		t.Skip("set INTERPOSED_BIN to an interposed binary to run the git-rollback e2e")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	const addr = "127.0.0.1:7441"
+	const session = "git-session"
+	const subject = "git-bot"
+
+	cmd := exec.Command(bin, "up", "--listen", addr, "--posture", "observe", "--state", dir)
+	cmd.Env = append(os.Environ(), "HOME="+dir)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+
+	token := readToken(t, stderr)
+	waitReady(t, addr, token)
+
+	keyPath := filepath.Join(dir, "git-bot.key")
+	c, err := New(subject, WithAddr(addr), WithSubject(subject), WithKeyFile(keyPath))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if err := c.EnrollSelf(context.Background(), token); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if code := opPost(t, addr, token, "/api/rollbacks", `{"enabled":true}`); code != http.StatusOK {
+		t.Fatalf("enable rollbacks: status %d", code)
+	}
+
+	// Build the real binaries.
+	vcsBin := filepath.Join(dir, "vcs")
+	execBin := filepath.Join(dir, "executor")
+	for _, b := range []struct{ out, pkg string }{{vcsBin, "./cmd/vcs"}, {execBin, "./cmd/executor"}} {
+		build := exec.Command("go", "build", "-o", b.out, b.pkg)
+		build.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", b.pkg, err, out)
+		}
+	}
+
+	// A repo with one committed file (the pre-image), then an agent change.
+	repo := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		g := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		g.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := g.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("config", "user.name", "t")
+	git("config", "user.email", "t@t")
+	tracked := filepath.Join(repo, "app.txt")
+	if err := os.WriteFile(tracked, []byte("original\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	git("add", "-A")
+	git("commit", "-q", "-m", "first")
+	before, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse: %v", err)
+	}
+	beforeHEAD := strings.TrimSpace(string(before))
+
+	// Governed commit of the agent's change through the floor.
+	if err := os.WriteFile(tracked, []byte("MODIFIED\n"), 0o644); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	env := append(os.Environ(),
+		"INTERPOSE_ADDR="+addr,
+		"INTERPOSE_AGENT="+subject,
+		"INTERPOSE_AGENT_KEY="+keyPath,
+		"INTERPOSE_SESSION="+session,
+	)
+	w := exec.Command(vcsBin, "commit", repo, "-m", "agent change")
+	w.Env = env
+	if out, err := w.CombinedOutput(); err != nil {
+		t.Fatalf("vcs commit failed: %v\n%s", err, out)
+	}
+	after, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if strings.TrimSpace(string(after)) == beforeHEAD {
+		t.Fatalf("commit did not advance HEAD")
+	}
+
+	// The operator lists the commit as reversible under filesystem.write.
+	row, ok := operatorSessions(t, addr, token)[session]
+	if !ok {
+		t.Fatalf("git session not listed reversible: %v", operatorSessions(t, addr, token))
+	}
+	caps, _ := row["capabilities"].([]any)
+	if len(caps) != 1 || caps[0] != "filesystem.write" {
+		t.Fatalf("capabilities = %v, want [filesystem.write]", row["capabilities"])
+	}
+	if int(row["reversible_steps"].(float64)) != 1 {
+		t.Fatalf("reversible steps = %v, want 1", row["reversible_steps"])
+	}
+
+	// Request + reverse: the executor resets the branch to the pre-commit HEAD.
+	if code := opPost(t, addr, token, "/api/rollback/request", `{"session":"`+session+`"}`); code != http.StatusOK {
+		t.Fatalf("request rollback: status %d", code)
+	}
+	ex := exec.Command(execBin, "run", "--once",
+		"--subject", subject, "--key", keyPath, "--addr", addr,
+		"--vault", filepath.Join(dir, "vault"))
+	if out, err := ex.CombinedOutput(); err != nil {
+		t.Fatalf("executor run: %v\n%s", err, out)
+	}
+
+	head, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if strings.TrimSpace(string(head)) != beforeHEAD {
+		t.Fatalf("rollback did not reset HEAD: got %s want %s", strings.TrimSpace(string(head)), beforeHEAD)
+	}
+	if b, _ := os.ReadFile(tracked); string(b) != "original\n" {
+		t.Fatalf("rollback did not restore the working tree: got %q", b)
+	}
+	t.Logf("git-rollback e2e ok: governed commit recorded, operator listed it, executor reset the branch to the pre-commit HEAD")
 }
 
 // operatorSessions fetches the operator reversible-sessions list (piece 1) and

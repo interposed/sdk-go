@@ -40,6 +40,7 @@ import (
 
 	interpose "github.com/interposed/sdk-go"
 	fsprov "github.com/interposed/sdk-go/provider/fs"
+	gitprov "github.com/interposed/sdk-go/provider/git"
 	"github.com/interposed/sdk-go/provider/local"
 	"github.com/interposed/sdk-go/provider/mem0"
 	"github.com/interposed/sdk-go/provider/turbopuffer"
@@ -156,6 +157,12 @@ func runCmd(args []string) {
 	// the file recorder's.
 	reg.Register("fs", "", func(string) (interpose.MemoryProvider, error) {
 		return fsprov.New(*fsCheckpoints)
+	})
+	// The git snapshot provider: reverses a `git:<repo>` snapshot node by
+	// resetting the branch to the checkpointed pre-commit HEAD. Keyless; it reads
+	// the checkpoint sha from the node and needs no state of its own. Local only.
+	reg.Register("git", "", func(string) (interpose.MemoryProvider, error) {
+		return gitprov.New(), nil
 	})
 
 	c, err := interpose.New(*subject,
