@@ -39,6 +39,7 @@ import (
 	"time"
 
 	interpose "github.com/interposed/sdk-go"
+	"github.com/interposed/sdk-go/provider/local"
 	"github.com/interposed/sdk-go/provider/mem0"
 	"github.com/interposed/sdk-go/provider/turbopuffer"
 	"github.com/interposed/sdk-go/vault"
@@ -79,6 +80,13 @@ func defaultVaultDir() string {
 	return filepath.Join(home, ".interposed", "vault")
 }
 
+// defaultLocalStore is where the keyless local provider keeps its store, matching
+// the memory floor's default (INTERPOSE_MEMORY_STORE).
+func defaultLocalStore() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".interposed", "memory")
+}
+
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	addr := fs.String("addr", interpose.DefaultAddr, "daemon address host:port")
@@ -87,9 +95,11 @@ func runCmd(args []string) {
 	vaultDir := fs.String("vault", defaultVaultDir(), "box-local sealed vault directory")
 	envKeys := fs.Bool("env-keys", false, "dev only: lease credentials from the environment instead of the vault")
 	interval := fs.Duration("interval", 10*time.Second, "poll interval")
+	once := fs.Bool("once", false, "run a single poll-and-reverse pass, then exit (for cron or a one-shot reversal)")
 	mem0Ref := fs.String("mem0-ref", "mem0", "vault ref (or env var with --env-keys) the mem0 credential is stored under")
 	tpufRef := fs.String("turbopuffer-ref", "turbopuffer", "vault ref (or env var with --env-keys) the turbopuffer credential is stored under")
 	tpufRegion := fs.String("turbopuffer-region", "", "turbopuffer region (optional; adapter default if empty)")
+	localStore := fs.String("local-store", defaultLocalStore(), "store dir for the keyless local provider (must match the memory floor's store)")
 	_ = fs.Parse(args)
 
 	if *subject == "" || *keyFile == "" {
@@ -126,6 +136,12 @@ func runCmd(args []string) {
 		}
 		return turbopuffer.New(secret, opts...), nil
 	})
+	// The keyless local provider: no credential (empty ref), so the executor
+	// reverses a session written through the memory floor's default store without
+	// a vault entry. Its store dir must match the floor's (--local-store).
+	reg.Register("local", "", func(string) (interpose.MemoryProvider, error) {
+		return local.New(*localStore)
+	})
 
 	c, err := interpose.New(*subject,
 		interpose.WithAddr(*addr),
@@ -138,6 +154,13 @@ func runCmd(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *once {
+		log.Printf("executor one-shot: subject=%s addr=%s vault=%s providers=%v",
+			*subject, *addr, brokerLabel(*vaultDir, *envKeys), reg.Names())
+		pass(ctx, c, reg, broker)
+		return
+	}
 
 	log.Printf("executor up: subject=%s addr=%s vault=%s providers=%v interval=%s",
 		*subject, *addr, brokerLabel(*vaultDir, *envKeys), reg.Names(), *interval)
