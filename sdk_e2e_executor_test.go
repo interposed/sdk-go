@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/interposed/sdk-go/vault"
 )
@@ -523,6 +525,121 @@ func TestE2E_GitCommitRollback(t *testing.T) {
 		t.Fatalf("rollback did not restore the working tree: got %q", b)
 	}
 	t.Logf("git-rollback e2e ok: governed commit recorded, operator listed it, executor reset the branch to the pre-commit HEAD")
+}
+
+// TestE2E_ProcessSpawnRollback proves the process-spawn compensation adapter end
+// to end against a real daemon: a governed `process spawn` starts a long-running
+// process and records a process.execute compensate node, the operator lists it
+// reversible, and the executor KILLS the process.
+//
+// Skipped unless INTERPOSED_BIN is set (see TestE2E_StandingExecutorLoop).
+func TestE2E_ProcessSpawnRollback(t *testing.T) {
+	bin := os.Getenv("INTERPOSED_BIN")
+	if bin == "" {
+		t.Skip("set INTERPOSED_BIN to an interposed binary to run the process-rollback e2e")
+	}
+	dir := t.TempDir()
+	const addr = "127.0.0.1:7442"
+	const session = "proc-session"
+	const subject = "proc-bot"
+
+	cmd := exec.Command(bin, "up", "--listen", addr, "--posture", "observe", "--state", dir)
+	cmd.Env = append(os.Environ(), "HOME="+dir)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+
+	token := readToken(t, stderr)
+	waitReady(t, addr, token)
+
+	keyPath := filepath.Join(dir, "proc-bot.key")
+	c, err := New(subject, WithAddr(addr), WithSubject(subject), WithKeyFile(keyPath))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if err := c.EnrollSelf(context.Background(), token); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	if code := opPost(t, addr, token, "/api/rollbacks", `{"enabled":true}`); code != http.StatusOK {
+		t.Fatalf("enable rollbacks: status %d", code)
+	}
+
+	procBin := filepath.Join(dir, "process")
+	execBin := filepath.Join(dir, "executor")
+	for _, b := range []struct{ out, pkg string }{{procBin, "./cmd/process"}, {execBin, "./cmd/executor"}} {
+		build := exec.Command("go", "build", "-o", b.out, b.pkg)
+		build.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", b.pkg, err, out)
+		}
+	}
+
+	// Governed spawn of a long-running process through the floor.
+	env := append(os.Environ(),
+		"INTERPOSE_ADDR="+addr,
+		"INTERPOSE_AGENT="+subject,
+		"INTERPOSE_AGENT_KEY="+keyPath,
+		"INTERPOSE_SESSION="+session,
+	)
+	w := exec.Command(procBin, "spawn", "--", "sleep", "300")
+	w.Env = env
+	out, err := w.CombinedOutput()
+	if err != nil {
+		t.Fatalf("process spawn failed: %v\n%s", err, out)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(out), "spawned pid %d", &pid); err != nil || pid == 0 {
+		t.Fatalf("could not parse pid from %q: %v", out, err)
+	}
+	t.Cleanup(func() { _ = exec.Command("kill", "-9", strconv.Itoa(pid)).Run() })
+	if !procAlive(pid) {
+		t.Fatalf("spawned pid %d is not alive", pid)
+	}
+
+	// The operator lists the spawn as reversible under process.execute.
+	row, ok := operatorSessions(t, addr, token)[session]
+	if !ok {
+		t.Fatalf("process session not listed reversible: %v", operatorSessions(t, addr, token))
+	}
+	caps, _ := row["capabilities"].([]any)
+	if len(caps) != 1 || caps[0] != "process.execute" {
+		t.Fatalf("capabilities = %v, want [process.execute]", row["capabilities"])
+	}
+
+	// Request + reverse: the executor kills the process.
+	if code := opPost(t, addr, token, "/api/rollback/request", `{"session":"`+session+`"}`); code != http.StatusOK {
+		t.Fatalf("request rollback: status %d", code)
+	}
+	ex := exec.Command(execBin, "run", "--once",
+		"--subject", subject, "--key", keyPath, "--addr", addr,
+		"--vault", filepath.Join(dir, "vault"))
+	if out, err := ex.CombinedOutput(); err != nil {
+		t.Fatalf("executor run: %v\n%s", err, out)
+	}
+
+	for i := 0; i < 40 && procAlive(pid); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if procAlive(pid) {
+		t.Fatalf("rollback did not kill pid %d", pid)
+	}
+	t.Logf("process-rollback e2e ok: governed spawn recorded, operator listed it, executor killed the process")
+}
+
+// procAlive reports whether pid is a genuinely running process (a zombie or an
+// absent pid counts as not alive).
+func procAlive(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	st := strings.TrimSpace(string(out))
+	if err != nil || st == "" || strings.HasPrefix(st, "Z") {
+		return false
+	}
+	return true
 }
 
 // operatorSessions fetches the operator reversible-sessions list (piece 1) and

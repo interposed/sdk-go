@@ -42,6 +42,7 @@ import (
 	fsprov "github.com/interposed/sdk-go/provider/fs"
 	gitprov "github.com/interposed/sdk-go/provider/git"
 	"github.com/interposed/sdk-go/provider/local"
+	procprov "github.com/interposed/sdk-go/provider/process"
 	"github.com/interposed/sdk-go/provider/mem0"
 	"github.com/interposed/sdk-go/provider/turbopuffer"
 	"github.com/interposed/sdk-go/vault"
@@ -163,6 +164,12 @@ func runCmd(args []string) {
 	// the checkpoint sha from the node and needs no state of its own. Local only.
 	reg.Register("git", "", func(string) (interpose.MemoryProvider, error) {
 		return gitprov.New(), nil
+	})
+	// The process provider: reverses a `process:<pid>` compensate node by killing
+	// the spawned process if it is still running (guarded against pid reuse).
+	// Keyless; the kill inverse is carried in the node.
+	reg.Register("process", "", func(string) (interpose.MemoryProvider, error) {
+		return procprov.New(), nil
 	})
 
 	c, err := interpose.New(*subject,
