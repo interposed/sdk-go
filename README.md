@@ -16,7 +16,7 @@ Go 1.25 or later.
 go get github.com/interposed/sdk-go
 ```
 
-> **Note:** The SDK signs requests with [aauth-go](https://github.com/aauth-dev/aauth-go) directly and no longer depends on the private `interposed/interpose` module. Until the aauth-go head it needs is tagged, the SDK's `go.mod` has a `replace` directive (`github.com/aauth-dev/aauth-go => ../aauth-go`), so for now clone aauth-go as a sibling to build.
+> **Note:** The SDK signs requests with [aauth-go](https://github.com/aauth-dev/aauth-go) directly. It needs `AuthClaims.ParentAgent`, which is in the [interposed fork](https://github.com/interposed/aauth-go) and not in an upstream release yet, so add this line to your own `go.mod` (Go does not apply a dependency's `replace` to its importer): `replace github.com/aauth-dev/aauth-go => github.com/interposed/aauth-go v0.3.1-interposed.1`
 
 ---
 

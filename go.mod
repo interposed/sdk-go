@@ -86,7 +86,8 @@ require (
 )
 
 // The SDK signs requests with aauth-go directly and carries no dependency on
-// the private interposed/interpose module. aauth-go is consumed from the
-// sibling checkout (its untagged head adds AuthClaims.ParentAgent), the same
-// way interpose and interposed consume it; tagging it is an owner step.
-replace github.com/aauth-dev/aauth-go => ../aauth-go
+// the interposed/interpose module. aauth-go comes from the interposed fork,
+// which adds AuthClaims.ParentAgent on top of upstream v0.3.0. A module that
+// imports this SDK needs the same replace line, since Go does not apply a
+// dependency's replace to its importer.
+replace github.com/aauth-dev/aauth-go => github.com/interposed/aauth-go v0.3.1-interposed.1
