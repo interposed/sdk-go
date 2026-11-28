@@ -6,7 +6,7 @@ test:
 
 # Build the sibling interpose daemon binary. Assumes layout:
 #   <parent>/interpose/
-#   <parent>/interpose-sdk-go/   <-- you are here
+#   <parent>/sdk-go/   <-- you are here
 build-interpose:
 	cd ../interpose && go build -o bin/interpose ./cmd/interpose
 

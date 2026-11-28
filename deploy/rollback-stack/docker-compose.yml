@@ -1,0 +1,42 @@
+# Reference rollback stack: the executor + a box-local sealed vault.
+# Optional. The memory provider is yours; this bundles only what interposed owns.
+#
+# The executor is built on the host (see build.sh) because it imports the private
+# interpose module via a local replace, so it is mounted in rather than baked
+# into an image. See README.md for the full setup checklist.
+
+services:
+  executor:
+    image: gcr.io/distroless/static-debian12:nonroot
+    # The daemon runs on the same box; host networking reaches it on loopback.
+    # On a non-Linux host, drop this and use host.docker.internal for DAEMON_ADDR.
+    network_mode: host
+    restart: unless-stopped
+    user: nonroot
+    volumes:
+      - ./bin/executor:/executor:ro
+      - vault:/vault
+      - ${KEYFILE:-./agent.key}:/vault/agent.key:ro
+    entrypoint: ["/executor"]
+    command:
+      - run
+      - --subject=${SUBJECT:?set SUBJECT to your enrolled agent}
+      - --key=/vault/agent.key
+      - --addr=${DAEMON_ADDR:-127.0.0.1:7425}
+      - --vault=/vault
+      - --interval=${INTERVAL:-10s}
+
+  # Example self-hosted vector store you could point an adapter at. Uncomment and
+  # bring an adapter; interposed does not require it and ships no adapter for it.
+  #
+  # qdrant:
+  #   image: qdrant/qdrant:v1.12.4
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:6333:6333"
+  #   volumes:
+  #     - qdrant:/qdrant/storage
+
+volumes:
+  vault:
+  # qdrant:

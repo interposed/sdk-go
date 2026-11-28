@@ -14,7 +14,7 @@ import (
 	"os/exec"
 	"time"
 
-	interpose "github.com/interposed/interpose-sdk-go"
+	interpose "github.com/interposed/sdk-go"
 )
 
 func main() {
