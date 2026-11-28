@@ -33,7 +33,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 // ErrNotFound is returned by a Broker when no secret is stored for a ref.
@@ -167,13 +166,6 @@ func checkDirSafe(path string, fi os.FileInfo) error {
 		return fmt.Errorf("vault: dir %s is group/other writable (mode %#o)", path, fi.Mode().Perm())
 	}
 	return checkOwnedByMe(path, fi)
-}
-
-func checkOwnedByMe(path string, fi os.FileInfo) error {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("vault: %s is not owned by the current user", path)
-	}
-	return nil
 }
 
 // Put stores value under ref, sealing the updated store. It is the write path
