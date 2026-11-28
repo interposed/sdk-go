@@ -276,6 +276,59 @@ func (p *Provider) export(ctx context.Context, namespace string) ([]map[string]a
 	}
 }
 
+// List returns one page of a namespace's rows ordered by id. The cursor is the
+// last id of the previous page (rows with a greater id follow); Next is set
+// when the page came back full. A missing namespace lists as empty.
+func (p *Provider) List(ctx context.Context, namespace string, limit int, cursor string) (interpose.ListPage, error) {
+	if namespace == "" {
+		return interpose.ListPage{}, fmt.Errorf("turbopuffer: namespace is required")
+	}
+	if limit <= 0 || limit > exportPage {
+		limit = exportPage
+	}
+	body := map[string]any{
+		"rank_by":            []any{"id", "asc"},
+		"limit":              limit,
+		"include_attributes": true,
+	}
+	if cursor != "" {
+		body["filters"] = []any{"id", "Gt", cursor}
+	}
+	var out struct {
+		Rows []map[string]any `json:"rows"`
+	}
+	if err := p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(namespace)+"/query", body, &out); err != nil {
+		if isNotFound(err) {
+			return interpose.ListPage{}, nil
+		}
+		return interpose.ListPage{}, err
+	}
+	page := interpose.ListPage{Records: rowsToRecords(out.Rows)}
+	if len(out.Rows) == limit {
+		page.Next = fmt.Sprint(out.Rows[len(out.Rows)-1]["id"])
+	}
+	return page, nil
+}
+
+// Delete removes rows by id from namespace. The namespace is in the request
+// path, so no other namespace can be touched. Deleting an absent id is a no-op
+// on turbopuffer's side.
+func (p *Provider) Delete(ctx context.Context, namespace string, ids []string) error {
+	if namespace == "" {
+		return fmt.Errorf("turbopuffer: namespace is required")
+	}
+	var del []any
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			del = append(del, id)
+		}
+	}
+	if len(del) == 0 {
+		return nil
+	}
+	return p.doJSON(ctx, http.MethodPost, "/v2/namespaces/"+url.PathEscape(namespace), map[string]any{"deletes": del}, nil)
+}
+
 func (p *Provider) deleteNamespace(ctx context.Context, namespace string) error {
 	err := p.doJSON(ctx, http.MethodDelete, "/v2/namespaces/"+url.PathEscape(namespace), nil, nil)
 	if err != nil && isNotFound(err) {
@@ -465,4 +518,6 @@ func randID() string {
 var (
 	_ interpose.MemoryProvider = (*Provider)(nil)
 	_ interpose.Snapshotter    = (*Provider)(nil)
+	_ interpose.Lister         = (*Provider)(nil)
+	_ interpose.Deleter        = (*Provider)(nil)
 )

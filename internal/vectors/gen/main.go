@@ -1,7 +1,8 @@
 // Command gen emits golden wire vectors for cross-SDK compatibility testing.
 //
-// It exercises the REAL implementation (interpose/pkg/aauth + client path)
-// with a fixed Ed25519 seed and fixed JWT timestamps, then records every
+// It exercises the REAL implementation the SDK signs with (aauth-go, the same
+// calls psclient.go makes) with a fixed Ed25519 seed and fixed JWT timestamps
+// and jti, then records every
 // byte a conforming SDK must reproduce: the aa-agent+jwt, the Signature-Key
 // header, Content-Digest, Signature-Input, and Signature.
 //
@@ -26,9 +27,8 @@ import (
 	"strings"
 	"time"
 
+	aauth "github.com/aauth-dev/aauth-go"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/interposed/interpose/pkg/aauth"
-	aauthserver "github.com/interposed/interpose/pkg/aauth/server"
 )
 
 // Fixed inputs — never change these once vectors ship, add new vector sets instead.
@@ -37,7 +37,8 @@ const (
 	agentID  = "aauth:vector-agent@vector-host"
 	psURL    = "http://127.0.0.1:7421"
 	iatFixed = 1800000000 // 2027-01-15T08:00:00Z
-	ttlSec   = 86400      // DefaultAgentTokenTTL
+	ttlSec   = 86400      // aauth-go caps agent tokens at 24h
+	jtiFixed = "vector-jti-0001"
 	reqURL   = "http://127.0.0.1:7421/permission"
 )
 
@@ -79,45 +80,50 @@ func main() {
 	priv := ed25519.NewKeyFromSeed(seed)
 	pub := priv.Public().(ed25519.PublicKey)
 
-	agent := &aauth.Agent{ID: agentID, Priv: priv, Pub: pub, PSURL: psURL, TokenTTL: 0}
-	jwk := agent.JWK()
+	jwk := aauth.NewEd25519JWK(pub)
+	thumb := jwk.Thumbprint()
 
-	// Deterministic mint: same claim shape as Agent.MintToken, fixed times.
+	// Deterministic mint: same claim shape as aauth-go Agent.MintToken for a
+	// self-issued token with no issuer, with fixed times and jti.
 	claims := aauth.AgentClaims{
+		DWK: aauth.WellKnownAgent,
 		PS:  psURL,
 		Cnf: aauth.Cnf{JWK: &jwk},
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   agentID,
-			Issuer:    agentID,
+			ID:        jtiFixed,
 			IssuedAt:  jwt.NewNumericDate(unix(iatFixed)),
 			ExpiresAt: jwt.NewNumericDate(unix(iatFixed + ttlSec)),
 		},
 	}
-	tok, err := aauth.MintAgent(claims, priv)
+	tok, err := aauth.MintAgentToken(claims, priv, jwk.Kid)
 	must(err)
 
 	parts := strings.Split(tok, ".")
 	hdr := b64urlDecode(parts[0])
 	cls := b64urlDecode(parts[1])
 
-	// Permission request — exactly the client.RequestPermission path.
-	body, err := json.Marshal(aauthserver.PermissionRequest{Scope: "file.write", Target: "/tmp/output.txt"})
+	// Permission request: exactly the psClient.RequestPermission path.
+	body, err := json.Marshal(struct {
+		Scope  string `json:"scope"`
+		Target string `json:"target"`
+	}{Scope: "file.write", Target: "/tmp/output.txt"})
 	must(err)
 	req, err := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
 	must(err)
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = int64(len(body))
 	aauth.AttachSignatureKey(req, tok)
-	must(aauth.SignRequest(req, priv, agent.Thumbprint()))
+	must(aauth.SignRequest(req, priv, thumb))
 
 	created := extractCreated(req.Header.Get("Signature-Input"))
 
 	v := vectors{
-		Comment:    "Golden wire vectors generated from interpose/pkg/aauth. Do not edit; regenerate with `go run ./internal/vectors/gen`. Consumers must byte-match every field.",
+		Comment:    "Golden wire vectors generated from aauth-go. Do not edit; regenerate with `go run ./internal/vectors/gen`. Consumers must byte-match every field.",
 		SeedHex:    seedHex,
 		PubHex:     hex.EncodeToString(pub),
 		JWK:        jwk,
-		Thumbprint: agent.Thumbprint(),
+		Thumbprint: thumb,
 		AgentJWT: agentJWTVec{
 			ID: agentID, PS: psURL, Iat: iatFixed, Exp: iatFixed + ttlSec,
 			Token: tok, Header: hdr, Claims: cls,

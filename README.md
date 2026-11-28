@@ -16,7 +16,7 @@ Go 1.25 or later.
 go get github.com/interposed/sdk-go
 ```
 
-> **Note:** The SDK currently imports AAuth primitives from `interposed/interpose`, which is still a private repo. External users will not be able to `go build` until those primitives are relocated into this SDK (planned). For local development against both repos, clone them as siblings - the SDK's `go.mod` has a `replace` directive (`github.com/interposed/interpose => ../interpose`) that picks up your local checkout automatically.
+> **Note:** The SDK signs requests with [aauth-go](https://github.com/aauth-dev/aauth-go) directly and no longer depends on the private `interposed/interpose` module. Until the aauth-go head it needs is tagged, the SDK's `go.mod` has a `replace` directive (`github.com/aauth-dev/aauth-go => ../aauth-go`), so for now clone aauth-go as a sibling to build.
 
 ---
 

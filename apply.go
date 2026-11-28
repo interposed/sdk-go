@@ -35,9 +35,10 @@ type FailedStep struct {
 // RollbackReport is the outcome of applying a session's plan.
 type RollbackReport struct {
 	Session   string
-	Applied   []string     // node ids undone, in the order they were undone
-	Failed    []FailedStep // the step that halted the rollback, if any
-	BlockedBy string       // the pivot id the plan stopped at, if any
+	Applied   []string          // node ids undone, in the order they were undone
+	Actions   map[string]string // node id -> the reversal the executor actually ran (accountability)
+	Failed    []FailedStep      // the step that halted the rollback, if any
+	BlockedBy string            // the pivot id the plan stopped at, if any
 }
 
 // providerResolver maps a step's Target to the provider that can undo it. The
@@ -142,8 +143,34 @@ func (c *Client) rollback(ctx context.Context, session string, resolve providerR
 // unverified restore, or an unresolvable provider is surfaced, not skipped). It
 // is pure over the resolver, so ordering and stop-on-failure behavior can be
 // tested without a daemon or a vault.
+// actionLabel describes, truthfully, the reversal the executor is about to run
+// for a step - built from the very fields it hands the provider (the checkpoint
+// sha, the target pid), so it is the real command, not a guess. It is reported
+// back for the accountability log and shown to the operator after the fact; it
+// is produced here, in the one place that actually knows what was done.
+func actionLabel(s PlanStep) string {
+	switch ProviderName(s.Target) {
+	case "git":
+		sha := s.Checkpoint
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		return "git reset --hard " + sha
+	case "process":
+		return "SIGTERM→SIGKILL " + s.Target
+	}
+	switch RollbackClass(s.Class) {
+	case ClassSnapshot:
+		return "restored to checkpoint"
+	case ClassCompensate:
+		return "compensated record"
+	default:
+		return "reversed"
+	}
+}
+
 func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver) RollbackReport {
-	var rep RollbackReport
+	rep := RollbackReport{Actions: map[string]string{}}
 
 	for _, s := range steps {
 		p, err := resolve(ctx, s.Target)
@@ -172,6 +199,7 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 				return rep
 			}
 			rep.Applied = append(rep.Applied, s.NodeID)
+			rep.Actions[s.NodeID] = actionLabel(s)
 
 		case ClassCompensate:
 			if comp == nil {
@@ -183,6 +211,7 @@ func applySteps(ctx context.Context, steps []PlanStep, resolve providerResolver)
 				return rep
 			}
 			rep.Applied = append(rep.Applied, s.NodeID)
+			rep.Actions[s.NodeID] = actionLabel(s)
 
 		default:
 			// Fail closed on an unrecognized reversal class rather than continue:
@@ -276,6 +305,7 @@ func (c *Client) reportResult(ctx context.Context, rep RollbackReport) error {
 	body, err := json.Marshal(map[string]any{
 		"session":    rep.Session,
 		"applied":    rep.Applied,
+		"actions":    rep.Actions,
 		"failed":     rep.Failed,
 		"blocked_by": rep.BlockedBy,
 	})

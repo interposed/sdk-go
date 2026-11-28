@@ -23,7 +23,6 @@ import (
 	"time"
 
 	aauth "github.com/aauth-dev/aauth-go"
-	aauthclient "github.com/interposed/interpose/pkg/aauth/client"
 )
 
 // DefaultAddr is the address the SDK connects to when neither WithAddr
@@ -35,16 +34,16 @@ const DefaultAddr = "127.0.0.1:7425"
 // for agent actions. One Client per agent process; safe for concurrent
 // use across goroutines.
 //
-// Under the hood, Client delegates to interpose's pkg/aauth/client which
-// implements the full AAuth wire protocol: Signature-Key header, RFC 9421
-// HTTP Message Signatures, Content-Digest. The one thing the SDK overrides is
+// Under the hood, Client signs with aauth-go (psclient.go), which implements
+// the full AAuth wire protocol: Signature-Key header, RFC 9421 HTTP Message
+// Signatures, Content-Digest. The one thing the SDK overrides is
 // the token: instead of a bare aauth agent token (typ aa-agent+jwt, which the
 // daemon rejects), it self-mints the auth token the interposed daemon expects
 // (typ aa-auth+jwt) via WithTokenSource - see mintInterposedAuthToken. The SDK
 // exposes a small, opinionated API on top of that ceremony so agent code never
 // has to think about JWTs or signatures.
 type Client struct {
-	aac      *aauthclient.Client
+	aac      *psClient
 	pid      int
 	recorder MutationRecorder
 	session  string // threads governed calls + rollback nodes to one session
@@ -177,7 +176,7 @@ func New(agentName string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("create agent identity: %w", err)
 	}
 
-	c.aac = aauthclient.New("http://"+c.addr, agent)
+	c.aac = newPSClient("http://"+c.addr, agent)
 	if c.httpClient != nil {
 		c.aac.HTTPClient = c.httpClient
 	}
@@ -233,7 +232,7 @@ func (c *Client) RequestPermission(ctx context.Context, scope, target string) er
 	if scope == "" || target == "" {
 		return fmt.Errorf("%w: scope and target are required", ErrInvalidRequest)
 	}
-	res, err := c.aac.RequestPermission(ctx, aauthclient.PermissionRequest{
+	res, err := c.aac.RequestPermission(ctx, permissionRequest{
 		Scope:  scope,
 		Target: target,
 		PID:    c.pid,

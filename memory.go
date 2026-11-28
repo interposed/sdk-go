@@ -99,6 +99,31 @@ type Compensator interface {
 	Compensate(ctx context.Context, namespace, inverse, idempotencyKey string) error
 }
 
+// ListPage is one bounded page of a namespace listing. Next is an opaque cursor
+// for the following page; empty means there is no more.
+type ListPage struct {
+	Records []Record
+	Next    string
+}
+
+// Lister is the optional capability of a provider that can enumerate a
+// namespace without a query, one bounded page at a time (for a console that
+// shows what an agent's memory holds). limit is the page size; cursor is the
+// Next of the previous page, empty for the first. A missing namespace lists as
+// empty. A record's creation time, when the backend reports one, is in
+// Metadata["created_at"].
+type Lister interface {
+	List(ctx context.Context, namespace string, limit int, cursor string) (ListPage, error)
+}
+
+// Deleter is the optional capability of a provider that can delete records by
+// id. Delete MUST refuse an id that belongs to a namespace other than the one
+// passed, so a caller scoped to one namespace cannot delete another's records.
+// An id that is already gone is not an error.
+type Deleter interface {
+	Delete(ctx context.Context, namespace string, ids []string) error
+}
+
 // Memory is a governed client for one memory provider. Every Read and Write is
 // checked against the daemon (policy + task-scope + audit) before it reaches
 // the provider, and every Write that mutates records a rollback node.

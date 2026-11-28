@@ -38,6 +38,8 @@ import (
 
 	interpose "github.com/interposed/sdk-go"
 	"github.com/interposed/sdk-go/provider/local"
+	"github.com/interposed/sdk-go/provider/mem0"
+	"github.com/interposed/sdk-go/provider/turbopuffer"
 )
 
 func main() {
@@ -80,6 +82,8 @@ func defaultStoreDir() string {
 // common holds the flags every subcommand shares and builds the governed client.
 type common struct {
 	addr, subject, keyFile, session, store, ns string
+	provider, base, region, secretRef          string
+	infer                                      bool
 }
 
 func envOr(key, def string) string {
@@ -99,6 +103,11 @@ func bindCommon(fs *flag.FlagSet, c *common) {
 	fs.StringVar(&c.session, "session", os.Getenv("INTERPOSE_SESSION"), "session id (env INTERPOSE_SESSION)")
 	fs.StringVar(&c.store, "store", envOr("INTERPOSE_MEMORY_STORE", defaultStoreDir()), "local provider store dir (env INTERPOSE_MEMORY_STORE)")
 	fs.StringVar(&c.ns, "ns", envOr("INTERPOSE_MEMORY_NS", "default"), "memory namespace (env INTERPOSE_MEMORY_NS)")
+	fs.StringVar(&c.provider, "provider", envOr("INTERPOSE_MEMORY_PROVIDER", "local"), "memory provider: local|mem0|turbopuffer (env INTERPOSE_MEMORY_PROVIDER)")
+	fs.StringVar(&c.base, "base", os.Getenv("INTERPOSE_MEMORY_BASE"), "provider base URL override (env INTERPOSE_MEMORY_BASE)")
+	fs.StringVar(&c.region, "region", os.Getenv("INTERPOSE_MEMORY_REGION"), "turbopuffer region, e.g. gcp-us-central1 (env INTERPOSE_MEMORY_REGION)")
+	fs.StringVar(&c.secretRef, "secret-ref", os.Getenv("INTERPOSE_MEMORY_REF"), "lease ref for the provider key (default: the provider id)")
+	fs.BoolVar(&c.infer, "infer", os.Getenv("INTERPOSE_MEMORY_INFER") == "1", "let the provider's own extractor decide what to keep from the saved turns (mem0); default verbatim (env INTERPOSE_MEMORY_INFER=1)")
 }
 
 func (c common) validate(fs *flag.FlagSet) {
@@ -110,12 +119,11 @@ func (c common) validate(fs *flag.FlagSet) {
 }
 
 // client builds a governed client with the daemon recorder on, so writes record
-// rollback nodes. The provider is the local reference store.
+// rollback nodes, then the configured provider. For a keyed provider (mem0,
+// turbopuffer) the API key is leased from the daemon just-in-time (held under the
+// operator's keyslot vault, never with this process), so the client must be built
+// first - it carries the agent key the lease is signed with.
 func (c common) client() (*interpose.Client, interpose.MemoryProvider) {
-	prov, err := local.New(c.store)
-	if err != nil {
-		log.Fatalf("memory: %v", err)
-	}
 	opts := []interpose.Option{
 		interpose.WithSubject(c.subject),
 		interpose.WithSession(c.session),
@@ -129,7 +137,65 @@ func (c common) client() (*interpose.Client, interpose.MemoryProvider) {
 	if err != nil {
 		log.Fatalf("memory: client: %v", err)
 	}
+	prov, err := c.buildProvider(cl)
+	if err != nil {
+		log.Fatalf("memory: provider: %v", err)
+	}
 	return cl, prov
+}
+
+// buildProvider constructs the configured memory provider. The keyless `local`
+// store is the default so the floor works before any key exists; mem0 and
+// turbopuffer lease their API key from the daemon (DaemonBroker). This is the
+// write-side counterpart of the registry the reversal executor already uses;
+// both lease the same way through vault.Broker.
+func (c common) buildProvider(cl *interpose.Client) (interpose.MemoryProvider, error) {
+	switch c.provider {
+	case "", "local":
+		return local.New(c.store)
+	case "mem0":
+		key, err := c.leaseKey(cl)
+		if err != nil {
+			return nil, err
+		}
+		var opts []mem0.Option
+		if c.base != "" {
+			opts = append(opts, mem0.WithBaseURL(c.base))
+		}
+		if c.infer {
+			opts = append(opts, mem0.WithInfer(true))
+		}
+		return mem0.New(key, opts...), nil
+	case "turbopuffer":
+		key, err := c.leaseKey(cl)
+		if err != nil {
+			return nil, err
+		}
+		var opts []turbopuffer.Option
+		if c.base != "" {
+			opts = append(opts, turbopuffer.WithBaseURL(c.base))
+		}
+		if c.region != "" {
+			opts = append(opts, turbopuffer.WithRegion(c.region))
+		}
+		return turbopuffer.New(key, opts...), nil
+	default:
+		return nil, fmt.Errorf("provider %q is not writable via `memory save` (use local, mem0, or turbopuffer)", c.provider)
+	}
+}
+
+// leaseKey leases the provider's API key from the daemon, signed with the agent
+// key. The ref defaults to the provider id.
+func (c common) leaseKey(cl *interpose.Client) (string, error) {
+	ref := c.secretRef
+	if ref == "" {
+		ref = c.provider
+	}
+	s, err := interpose.NewDaemonBroker(cl).Lease(context.Background(), ref)
+	if err != nil {
+		return "", fmt.Errorf("lease %s key: %w", c.provider, err)
+	}
+	return s.Value, nil
 }
 
 func saveCmd(args []string) {

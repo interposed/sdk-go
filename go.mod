@@ -13,7 +13,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.3
 	github.com/aws/aws-sdk-go-v2/service/kms v1.63.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/interposed/interpose v0.8.2
 	google.golang.org/api v0.304.0
 )
 
@@ -86,9 +85,8 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-// The SDK is public but its interposed/interpose dependency is still
-// private — pkg/aauth/* in interpose will be relocated into this SDK
-// so it builds for external consumers. Until then, this replace
-// directive lets contributors build the SDK locally when both repos
-// are cloned as siblings (see README.md).
-replace github.com/interposed/interpose => ../interpose
+// The SDK signs requests with aauth-go directly and carries no dependency on
+// the private interposed/interpose module. aauth-go is consumed from the
+// sibling checkout (its untagged head adds AuthClaims.ParentAgent), the same
+// way interpose and interposed consume it; tagging it is an owner step.
+replace github.com/aauth-dev/aauth-go => ../aauth-go

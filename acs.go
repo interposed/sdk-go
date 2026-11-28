@@ -185,7 +185,7 @@ func (c *Client) buildACSEnvelope(tc ToolCall) acsEnvelope {
 }
 
 // signedPost sends a POST signed with the agent's key and proof-of-possession
-// header, mirroring the ceremony in pkg/aauth/client so the daemon resolves the
+// header, mirroring the ceremony in psClient so the daemon resolves the
 // same verified principal for an ACS call as for a permission call.
 func (c *Client) signedPost(ctx context.Context, url string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))

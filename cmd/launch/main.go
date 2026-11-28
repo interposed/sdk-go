@@ -7,14 +7,23 @@
 // `memory` CLI reads, and execs the session command. Inside that session a bare
 // `memory save|recall` runs as the enrolled agent, records a rollback node, and
 // so shows up in the operator's reversible sessions and can be reversed by the
-// executor. No legacy `interpose memory`, no provider account (the default local
-// provider is keyless).
+// executor. No legacy `interpose memory`.
+//
+// By default the session's memory lands in the keyless `local` floor. Point it at
+// a connected provider (mem0, turbopuffer) with --provider; launch exports the
+// env the `memory` CLI reads, so a bare `memory save` inside the session leases
+// that provider's key from the daemon (held sealed under the operator's vault)
+// and writes there - no provider flags to repeat inside the session.
 //
 // Usage:
 //
 //	# enroll the agent on a dev daemon, then run a Claude session wired to memory
 //	launch --subject notes-bot --session today \
 //	    --enroll-token "$INTERPOSED_TOKEN" --memory-bin ./bin -- claude
+//
+//	# a Claude session whose memory lands in the connected mem0 provider
+//	launch --subject notes-bot --session today \
+//	    --provider mem0 --secret-ref mem0 --ns notes --memory-bin ./bin -- claude
 //
 //	# already-enrolled agent, run any command with governed memory in its env
 //	launch --subject notes-bot --session today -- bash
@@ -38,12 +47,32 @@ import (
 
 type config struct {
 	subject, session, addr, keyFile, store, enrollToken, memoryBin string
+	provider, secretRef, base, region, ns                          string
+	extraction, recall                                             string // "" = inherit from the provider's Memory settings
 	instruct                                                       bool
 }
 
-// memoryInstruction is appended to a Claude session's system prompt so the model
-// uses the governed memory floor instead of ad-hoc notes.
-const memoryInstruction = "You have durable, governed memory. To remember something across turns, run `memory save --ns <namespace> --id <id> --data <text>`; to recall, run `memory recall --ns <namespace> [--query <text>]`. Every save is governed and recorded, so it can be rolled back. Prefer this over keeping notes in context."
+// memoryInstruction builds the system-prompt nudge appended to a Claude session so
+// the model uses the governed memory floor. It is tailored to the session's
+// resolved behavior: a recall line unless recall is off, and a save line that
+// matches the extraction mode (agent-driven verbatim saves, or native where the
+// model hands the provider recent turns to extract). The provider, key lease and
+// default namespace are wired through the environment, so the model never names a
+// provider.
+func memoryInstruction(cfg config) string {
+	var b strings.Builder
+	b.WriteString("You have durable, governed memory. ")
+	if cfg.recall != "off" {
+		b.WriteString("At the start of the session run `memory recall [--query <text>]` to pull any relevant past memories into context. ")
+	}
+	if cfg.extraction == "native" {
+		b.WriteString("As you work, periodically run `memory save --data <recent conversation turns>`; the memory provider extracts and dedupes the facts worth keeping. ")
+	} else {
+		b.WriteString("To remember something across turns, run `memory save --id <id> --data <text>`; it is stored verbatim. ")
+	}
+	b.WriteString("Pass --ns <namespace> to group related memories; it defaults to the session's configured namespace. Every save is governed and recorded, so it can be rolled back. Prefer this over keeping notes in context.")
+	return b.String()
+}
 
 func main() {
 	cfg, cmd := parseArgs(os.Args[1:])
@@ -85,7 +114,12 @@ func main() {
 		_ = os.Setenv("PATH", cfg.memoryBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
 
-	args := maybeInstruct(cmd, cfg.instruct)
+	// Resolve the session's memory behavior from the provider's Memory settings
+	// (the owner's defaults), so `launch --provider mem0 -- claude` inherits them;
+	// explicit flags above already won and are left untouched.
+	resolveMemoryDefaults(c, &cfg)
+
+	args := maybeInstruct(cmd, cfg.instruct, memoryInstruction(cfg))
 	env := mergeEnv(os.Environ(), sessionEnv(cfg), "")
 
 	bin, err := exec.LookPath(args[0])
@@ -140,6 +174,20 @@ func parseArgs(argv []string) (config, []string) {
 			cfg.enrollToken = next()
 		case "--memory-bin":
 			cfg.memoryBin = next()
+		case "--provider":
+			cfg.provider = next()
+		case "--secret-ref":
+			cfg.secretRef = next()
+		case "--base":
+			cfg.base = next()
+		case "--region":
+			cfg.region = next()
+		case "--ns":
+			cfg.ns = next()
+		case "--extraction":
+			cfg.extraction = next()
+		case "--recall":
+			cfg.recall = next()
 		case "--no-instruct":
 			cfg.instruct = false
 		case "-h", "--help":
@@ -170,18 +218,79 @@ func sessionEnv(cfg config) map[string]string {
 	if cfg.addr != "" {
 		kv["INTERPOSE_ADDR"] = cfg.addr
 	}
+	// Provider routing: a bare `memory save` inside the session reads these, so it
+	// targets the connected provider and leases its key without the session naming
+	// a provider. Unset values leave the memory CLI on its own defaults (local,
+	// ns "default", ref = provider id).
+	if cfg.provider != "" {
+		kv["INTERPOSE_MEMORY_PROVIDER"] = cfg.provider
+	}
+	if cfg.secretRef != "" {
+		kv["INTERPOSE_MEMORY_REF"] = cfg.secretRef
+	}
+	if cfg.base != "" {
+		kv["INTERPOSE_MEMORY_BASE"] = cfg.base
+	}
+	if cfg.region != "" {
+		kv["INTERPOSE_MEMORY_REGION"] = cfg.region
+	}
+	if cfg.ns != "" {
+		kv["INTERPOSE_MEMORY_NS"] = cfg.ns
+	}
+	if cfg.extraction == "native" {
+		kv["INTERPOSE_MEMORY_INFER"] = "1"
+	}
 	return kv
+}
+
+// resolveMemoryDefaults fills the session's memory behavior from the connected
+// provider's owner-set Memory settings (served by the daemon's describe), leaving
+// any value an explicit flag already set. Best-effort: a keyless/local or unset
+// provider needs none, and a daemon that cannot describe it (older build, agent not
+// granted, unreachable) leaves launch on its flags and built-in defaults.
+func resolveMemoryDefaults(c *interpose.Client, cfg *config) {
+	if cfg.provider == "" || cfg.provider == "local" {
+		return
+	}
+	ref := cfg.secretRef
+	if ref == "" {
+		ref = cfg.provider
+	}
+	pc, err := c.DescribeProvider(context.Background(), ref)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "launch: memory defaults not resolved, using flags (%v)\n", err)
+		return
+	}
+	if cfg.extraction == "" {
+		cfg.extraction = pc.Extraction
+	}
+	if cfg.ns == "" {
+		cfg.ns = pc.DefaultNS
+	}
+	if cfg.base == "" {
+		cfg.base = pc.Base
+	}
+	if cfg.region == "" {
+		cfg.region = pc.Region
+	}
+	if cfg.recall == "" {
+		if pc.AutoRecall {
+			cfg.recall = "on"
+		} else {
+			cfg.recall = "off"
+		}
+	}
 }
 
 // maybeInstruct appends a memory-usage system prompt when the session command is
 // `claude` and instruction is on, so the model actually uses the floor. For any
 // other command it is a no-op.
-func maybeInstruct(cmd []string, instruct bool) []string {
+func maybeInstruct(cmd []string, instruct bool, instruction string) []string {
 	if !instruct || len(cmd) == 0 || filepath.Base(cmd[0]) != "claude" {
 		return cmd
 	}
 	out := make([]string, 0, len(cmd)+2)
-	out = append(out, cmd[0], "--append-system-prompt", memoryInstruction)
+	out = append(out, cmd[0], "--append-system-prompt", instruction)
 	out = append(out, cmd[1:]...)
 	return out
 }
