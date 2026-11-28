@@ -168,7 +168,6 @@ func checkDirSafe(path string, fi os.FileInfo) error {
 	return checkOwnedByMe(path, fi)
 }
 
-
 // Put stores value under ref, sealing the updated store. It is the write path
 // an operator or a setup step uses to seed a provider credential; agents never
 // call it.
